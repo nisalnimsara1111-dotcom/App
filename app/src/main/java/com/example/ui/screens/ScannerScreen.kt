@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -650,6 +652,7 @@ private fun BookHeaderBar(
     HorizontalDivider(color = OsflTheme.colors.line)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SetupBookRow(
     setup: TradeSetup,
@@ -740,9 +743,10 @@ private fun SetupBookRow(
             )
         }
 
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             MetricInline("Entry", OsflEngine.fmtPx(setup.entry, dp))
             MetricInline("Stop", OsflEngine.fmtPx(setup.sl, dp))
@@ -764,17 +768,24 @@ private fun MetricInline(
     value: String,
     valueColor: androidx.compose.ui.graphics.Color? = null,
 ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = OsflTheme.colors.faint,
+            maxLines = 1,
+            softWrap = false,
         )
         Text(
             text = value,
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.Medium,
             color = valueColor ?: OsflTheme.colors.fg,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
