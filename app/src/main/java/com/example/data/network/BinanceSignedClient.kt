@@ -297,6 +297,7 @@ class BinanceSignedClient @Inject constructor(
     suspend fun fetchCurrentPublicIp(): String? {
         val candidates = listOf(
             "https://api.ipify.org?format=text",
+            "https://api64.ipify.org?format=text",
             "https://checkip.amazonaws.com",
         )
         for (url in candidates) {
@@ -317,13 +318,48 @@ class BinanceSignedClient @Inject constructor(
         return null
     }
 
+    suspend fun diagnoseMinus2015Cause(
+        apiKey: String,
+        apiSecret: String,
+        @Suppress("UNUSED_PARAMETER") useTestnet: Boolean = false,
+    ): String? {
+        val cleanKey = apiKey.trim()
+        val cleanSecret = apiSecret.trim()
+        if (cleanKey.isEmpty() || cleanSecret.isEmpty()) return null
+
+        val query = "recvWindow=5000&timestamp=${System.currentTimeMillis()}"
+        val sig = hmacSha256Hex(cleanSecret, query)
+        val req = Request.Builder()
+            .url("https://api.binance.com/api/v3/account?$query&signature=$sig")
+            .header("X-MBX-APIKEY", cleanKey)
+            .header("Cache-Control", "no-store")
+            .get()
+            .build()
+
+        return runCatching {
+            okHttpClient.newCall(req).await().use { res ->
+                val bodyStr = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+                if (res.isSuccessful) {
+                    "Your IP whitelist & key ARE valid, so your IP is accepted — open Binance API Management and check 'Enable Futures' on this key."
+                } else {
+                    val code = runCatching { errorAdapter.fromJson(bodyStr)?.code }.getOrNull()
+                    if (code == -2015) {
+                        "Binance Mainnet Futures still rejects this key/IP (-2015). Wait ~30s after saving your IP whitelist, verify 'Enable Futures' is ticked, and confirm this is a Mainnet key."
+                    } else {
+                        null
+                    }
+                }
+            }
+        }.getOrNull()
+    }
+
     private suspend fun signedRequest(
         method: String,
         path: String,
         params: List<Pair<String, String>>,
         apiKey: String,
         apiSecret: String,
-        useTestnet: Boolean,
+        @Suppress("UNUSED_PARAMETER") useTestnet: Boolean,
     ): String {
         val cleanKey = apiKey.trim()
         val cleanSecret = apiSecret.trim()
@@ -337,7 +373,7 @@ class BinanceSignedClient @Inject constructor(
         val query = allParams.joinToString("&") { (k, v) -> "$k=$v" }
         val signature = hmacSha256Hex(cleanSecret, query)
         val fullQuery = "$query&signature=$signature"
-        val base = if (useTestnet) BinanceFuturesClient.TESTNET_URL else BinanceFuturesClient.BASE_URL
+        val base = BinanceFuturesClient.BASE_URL
 
         val builder = Request.Builder()
             .header("X-MBX-APIKEY", cleanKey)

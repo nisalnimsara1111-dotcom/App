@@ -1,5 +1,6 @@
 package com.example.domain.engine
 
+import com.example.domain.model.Candle
 import com.example.domain.model.FindSetupsOptions
 import com.example.domain.model.MacroStatus
 import com.example.domain.model.SetupGrade
@@ -46,6 +47,9 @@ class OsflEngineTest {
         assertNotNull(setup.breaker)
         assertEquals(SetupStatus.ACTIVE, setup.status)
         assertEquals(127.0, setup.sl, 0.0001)
+        assertEquals(127.0, setup.liqSl ?: -1.0, 0.0001)
+        assertEquals(114.0, setup.liqTp ?: -1.0, 0.0001)
+        assertEquals(42, setup.liqTpIndex)
     }
 
     @Test
@@ -110,5 +114,72 @@ class OsflEngineTest {
         assertTrue(formatted.startsWith("A+ SHORT MODEL 15m · entry "))
         assertTrue(formatted.contains("· stop 127.00 · 2R "))
         assertTrue(formatted.endsWith("· macro 9:50–10:10"))
+    }
+
+    @Test
+    fun `resolvePreviousLiquiditySl and resolvePreviousLiquidityTp anchor to prior protected swings`() {
+        val pivots = OsflEngine.Pivots(
+            highs = listOf(
+                OsflEngine.Pivot(i = 15, price = 112.0), // prior protected BSL high for SHORT
+                OsflEngine.Pivot(i = 30, price = 109.5), // swept BSL pool
+            ),
+            lows = listOf(
+                OsflEngine.Pivot(i = 12, price = 94.0),  // deeper protected SSL low for LONG
+                OsflEngine.Pivot(i = 22, price = 101.0), // opposing SSL pool >= 1R for SHORT
+            ),
+        )
+        val dummyCandles = List(45) { idx ->
+            Candle(t = idx * 900_000L, o = 105.0, h = 107.0, l = 103.0, c = 105.0, v = 1000.0, closed = true)
+        }
+
+        val shortSl = OsflEngine.resolvePreviousLiquiditySl(
+            side = SetupSide.SHORT,
+            pivots = pivots,
+            pool = pivots.highs[1],
+            sweepIndex = 40,
+            entry = 106.0,
+            baseSl = 110.0,
+            atrVal = 2.0,
+        )
+        assertEquals(15, shortSl.i)
+        assertEquals(112.0, shortSl.price, 1e-6)
+
+        val shortTp = OsflEngine.resolvePreviousLiquidityTp(
+            side = SetupSide.SHORT,
+            candles = dummyCandles,
+            pivots = pivots,
+            sweepIndex = 40,
+            entry = 107.5,
+            liqSl = shortSl.price, // risk = 4.5
+            atrVal = 2.0,
+            rangeFrom = 10,
+        )
+        assertEquals(22, shortTp.i)
+        assertEquals(101.0, shortTp.price, 1e-6)
+
+        val longSl = OsflEngine.resolvePreviousLiquiditySl(
+            side = SetupSide.LONG,
+            pivots = pivots,
+            pool = pivots.lows[1],
+            sweepIndex = 40,
+            entry = 100.0,
+            baseSl = 96.0,
+            atrVal = 2.0,
+        )
+        assertEquals(12, longSl.i)
+        assertEquals(94.0, longSl.price, 1e-6)
+
+        val longTp = OsflEngine.resolvePreviousLiquidityTp(
+            side = SetupSide.LONG,
+            candles = dummyCandles,
+            pivots = pivots,
+            sweepIndex = 40,
+            entry = 100.0,
+            liqSl = longSl.price, // risk = 6.0
+            atrVal = 2.0,
+            rangeFrom = 10,
+        )
+        assertEquals(30, longTp.i)
+        assertEquals(109.5, longTp.price, 1e-6)
     }
 }

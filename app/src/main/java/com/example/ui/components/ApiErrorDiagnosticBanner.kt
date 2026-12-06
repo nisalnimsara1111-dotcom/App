@@ -19,6 +19,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -49,6 +50,7 @@ fun ApiErrorDiagnosticBanner(
     onRecheckIp: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    isVerifying: Boolean = false,
     onEditKeys: (() -> Unit)? = null,
 ) {
     val clipboard = LocalClipboardManager.current
@@ -179,12 +181,27 @@ fun ApiErrorDiagnosticBanner(
                 }
             }
 
+            if (!apiError.diagnosticHint.isNullOrBlank()) {
+                Text(
+                    text = apiError.diagnosticHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = OsflTheme.colors.fg,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(OsflTheme.colors.bg)
+                        .border(1.dp, OsflTheme.colors.shortAccent)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("api_error_diagnostic_hint"),
+                )
+            }
+
             if (apiError.kind == TradingApiErrorKind.IP_OR_PERMISSION_BLOCKED) {
                 Text(
                     text = "How to fix:\n" +
                         "1. Whitelist the public IP above in Binance API Management (mobile/Wi-Fi IPs rotate).\n" +
                         "2. Ensure 'Enable Futures' permission is checked on this API key.\n" +
-                        "3. Confirm ${if (useTestnet) "Futures Testnet" else "Mainnet"} matches where you created the key.",
+                        "3. Confirm your API key was created on Binance Mainnet (fapi.binance.com), not Testnet.",
                     style = MaterialTheme.typography.bodySmall,
                     color = OsflTheme.colors.fg,
                 )
@@ -205,6 +222,7 @@ fun ApiErrorDiagnosticBanner(
         ) {
             Button(
                 onClick = onRetry,
+                enabled = !isVerifying,
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("api_error_retry_btn"),
@@ -215,7 +233,17 @@ fun ApiErrorDiagnosticBanner(
                 ),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
             ) {
-                Text("Retry", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                if (isVerifying) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = OsflTheme.colors.bg,
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Verifying…", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("Retry", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                }
             }
             if (onEditKeys != null) {
                 OutlinedButton(

@@ -8,6 +8,7 @@ import com.example.data.local.TradeEntity
 import com.example.data.preferences.NotifyGradeFilter
 import com.example.data.preferences.SettingsStore
 import com.example.data.preferences.TradeMode
+import com.example.data.preferences.TradeRiskMode
 import com.example.data.preferences.UserSettings
 import com.example.data.repository.LiveCandleFeed
 import com.example.data.repository.LiveCandleRepository
@@ -209,6 +210,7 @@ data class ChartOverlays(
     val breaker: Boolean = true,
     val hunt: Boolean = true,
     val rr: Boolean = true,
+    val liq: Boolean = true,
     val volume: Boolean = true,
 )
 
@@ -260,11 +262,10 @@ class SetupDetailViewModel @Inject constructor(
             )
         } else {
             val cached = scannerRepository.getCachedCandles(setup.symbol, setup.tf)
-            val useTestnet = settings.tradeMode == TradeMode.LIVE && settings.useBinanceTestnet
             liveCandleRepository.streamCandles(
                 symbol = setup.symbol,
                 tf = setup.tf,
-                useTestnet = useTestnet,
+                useTestnet = false,
                 initialCandles = cached,
                 limit = 500,
             )
@@ -333,6 +334,7 @@ class SetupDetailViewModel @Inject constructor(
                 "breaker" -> cur.copy(breaker = !cur.breaker)
                 "hunt" -> cur.copy(hunt = !cur.hunt)
                 "rr" -> cur.copy(rr = !cur.rr)
+                "liq" -> cur.copy(liq = !cur.liq)
                 "volume" -> cur.copy(volume = !cur.volume)
                 else -> cur
             }
@@ -396,11 +398,10 @@ class TradesViewModel @Inject constructor(
         if (expandedId == null || trade == null) {
             flowOf(LiveCandleFeed())
         } else {
-            val useTestnet = trade.mode == TradeMode.LIVE.wire && settings.useBinanceTestnet
             liveCandleRepository.streamCandles(
                 symbol = trade.symbol,
                 tf = trade.tf,
-                useTestnet = useTestnet,
+                useTestnet = false,
                 limit = 140,
             )
         }
@@ -445,8 +446,18 @@ class TradesViewModel @Inject constructor(
     fun setTradeMode(mode: TradeMode) {
         viewModelScope.launch {
             settingsStore.setTradeMode(mode)
+            if (mode != TradeMode.LIVE) {
+                tradeManager.clearApiError()
+            } else {
+                tradeManager.clearApiError()
+                tradeManager.verifyLiveCredentials()
+            }
             tradeManager.refreshOpenTradesWithLivePrices()
         }
+    }
+
+    fun setTradeRiskMode(mode: TradeRiskMode) {
+        viewModelScope.launch { settingsStore.setTradeRiskMode(mode) }
     }
 
     fun refreshLivePrices() {
@@ -467,9 +478,9 @@ class TradesViewModel @Inject constructor(
         }
     }
 
-    fun saveAndVerifyApiKeys(apiKey: String, apiSecret: String, useTestnet: Boolean) {
+    fun saveAndVerifyApiKeys(apiKey: String, apiSecret: String) {
         viewModelScope.launch {
-            settingsStore.setUseBinanceTestnet(useTestnet)
+            settingsStore.setUseBinanceTestnet(false)
             settingsStore.saveCredentials(apiKey, apiSecret)
             tradeManager.verifyLiveCredentials()
         }
@@ -485,6 +496,16 @@ class TradesViewModel @Inject constructor(
         viewModelScope.launch {
             tradeManager.verifyLiveCredentials()
             tradeManager.refreshOpenTradesWithLivePrices()
+        }
+    }
+
+    fun onScreenResumed() {
+        val current = uiState.value
+        if (current.settings.tradeMode == TradeMode.LIVE &&
+            current.settings.hasApiKeys &&
+            current.runtimeStatus.apiError != null
+        ) {
+            retryLiveConnection()
         }
     }
 
@@ -575,7 +596,15 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun setTradeMode(mode: TradeMode) {
-        viewModelScope.launch { settingsStore.setTradeMode(mode) }
+        viewModelScope.launch {
+            settingsStore.setTradeMode(mode)
+            if (mode != TradeMode.LIVE) {
+                tradeManager.clearApiError()
+            } else if (settingsState.value.hasApiKeys) {
+                tradeManager.clearApiError()
+                tradeManager.verifyLiveCredentials()
+            }
+        }
     }
 
     fun setMarginPerTradeUsdt(margin: Double) {
@@ -594,12 +623,23 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { settingsStore.setSellOnlyTrades(sellOnly) }
     }
 
+    fun setTradeRiskMode(mode: TradeRiskMode) {
+        viewModelScope.launch { settingsStore.setTradeRiskMode(mode) }
+    }
+
     fun setUseBinanceTestnet(testnet: Boolean) {
-        viewModelScope.launch { settingsStore.setUseBinanceTestnet(testnet) }
+        viewModelScope.launch {
+            settingsStore.setUseBinanceTestnet(testnet)
+            if (settingsState.value.hasApiKeys) {
+                tradeManager.clearApiError()
+                tradeManager.verifyLiveCredentials()
+            }
+        }
     }
 
     fun saveAndVerifyApiKeys(apiKey: String, apiSecret: String) {
         viewModelScope.launch {
+            settingsStore.setUseBinanceTestnet(false)
             settingsStore.saveCredentials(apiKey, apiSecret)
             _loadedCredentials.value = apiKey.trim() to apiSecret.trim()
             tradeManager.verifyLiveCredentials()
@@ -610,6 +650,7 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             settingsStore.clearCredentials()
             _loadedCredentials.value = "" to ""
+            tradeManager.clearApiError()
         }
     }
 
@@ -623,6 +664,12 @@ class SettingsViewModel @Inject constructor(
 
     fun retryVerifyKeys() {
         viewModelScope.launch { tradeManager.verifyLiveCredentials() }
+    }
+
+    fun onScreenResumed() {
+        if (settingsState.value.hasApiKeys && tradingRuntimeStatus.value.apiError != null) {
+            retryVerifyKeys()
+        }
     }
 
     fun dismissApiError() {

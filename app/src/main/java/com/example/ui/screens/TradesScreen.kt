@@ -59,9 +59,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.TradeEntity
 import com.example.data.preferences.TradeMode
+import com.example.data.preferences.TradeRiskMode
 import com.example.data.repository.LiveCandleFeed
 import com.example.data.trading.TradeManager
 import com.example.domain.engine.OsflEngine
@@ -87,6 +90,10 @@ fun TradesScreen(
 
     var showLiveConfirmDialog by remember { mutableStateOf(false) }
     var showApiKeyDialog by remember { mutableStateOf(false) }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.onScreenResumed()
+    }
 
     // Live price polling while Trades tab is visible and open trades or Live mode are active
     LaunchedEffect(state.settings.tradeMode, state.openTrades.size) {
@@ -130,7 +137,7 @@ fun TradesScreen(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Paper tests strategy with live Binance prices · Live routes to Binance USD-M.",
+                            text = "Paper simulates Binance USD-M Futures · Live trades Binance USD-M Mainnet.",
                             style = MaterialTheme.typography.bodySmall,
                             color = OsflTheme.colors.muted,
                         )
@@ -173,6 +180,7 @@ fun TradesScreen(
                             }
                         }
                     },
+                    onSelectRiskMode = viewModel::setTradeRiskMode,
                     onOpenApiKeyDialog = { showApiKeyDialog = true },
                     onResetPaper = viewModel::resetPaperWallet,
                 )
@@ -190,6 +198,7 @@ fun TradesScreen(
                         onRetry = viewModel::retryLiveConnection,
                         onRecheckIp = viewModel::refreshPublicIp,
                         onDismiss = viewModel::dismissApiError,
+                        isVerifying = state.runtimeStatus.isVerifyingCredentials || state.runtimeStatus.isRefreshingPrices,
                         onEditKeys = { showApiKeyDialog = true },
                     )
                 }
@@ -299,7 +308,7 @@ fun TradesScreen(
             title = { Text("Enable Live Binance Trading?") },
             text = {
                 Text(
-                    text = "Live mode places real ${if (state.settings.useBinanceTestnet) "Binance Futures Testnet" else "Binance USD-M Futures"} orders:\n" +
+                    text = "Live mode places real Binance USD-M Futures (Mainnet) orders:\n" +
                         "• Margin: $${formatUsdt(state.settings.marginPerTradeUsdt)} per trade @ ${state.settings.tradeLeverage}x isolated\n" +
                         "• Max concurrent: ${state.settings.maxConcurrentTrades} open trades\n" +
                         "• Direction: ${if (state.settings.sellOnlyTrades) "SELL (Short) only" else "Long & Short"}",
@@ -332,10 +341,9 @@ fun TradesScreen(
 
     if (showApiKeyDialog) {
         BinanceApiKeyPromptDialog(
-            initialUseTestnet = state.settings.useBinanceTestnet,
             onDismiss = { showApiKeyDialog = false },
-            onSave = { key, secret, testnet ->
-                viewModel.saveAndVerifyApiKeys(key, secret, testnet)
+            onSave = { key, secret ->
+                viewModel.saveAndVerifyApiKeys(key, secret)
                 viewModel.setTradeMode(TradeMode.LIVE)
                 showApiKeyDialog = false
             },
@@ -347,10 +355,12 @@ fun TradesScreen(
 private fun TradeModeCard(
     state: TradesUiState,
     onSelectMode: (TradeMode) -> Unit,
+    onSelectRiskMode: (TradeRiskMode) -> Unit,
     onOpenApiKeyDialog: () -> Unit,
     onResetPaper: () -> Unit,
 ) {
     val settings = state.settings
+    val riskSummary = if (settings.tradeRiskMode == TradeRiskMode.PREV_LIQUIDITY) "PREV LIQ" else "1:2 R:R"
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -370,7 +380,7 @@ private fun TradeModeCard(
                 color = OsflTheme.colors.faint,
             )
             Text(
-                text = "${if (settings.sellOnlyTrades) "SELL ONLY" else "ALL SIDES"} · $${formatUsdt(settings.marginPerTradeUsdt)} · ${settings.tradeLeverage}x · MAX ${settings.maxConcurrentTrades}",
+                text = "${if (settings.sellOnlyTrades) "SELL ONLY" else "ALL SIDES"} · $riskSummary · $${formatUsdt(settings.marginPerTradeUsdt)} · ${settings.tradeLeverage}x",
                 style = MaterialTheme.typography.labelSmall,
                 color = OsflTheme.colors.muted,
             )
@@ -404,6 +414,29 @@ private fun TradeModeCard(
             }
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "SL / TP",
+                style = MaterialTheme.typography.labelSmall,
+                color = OsflTheme.colors.faint,
+            )
+            TradeRiskMode.entries.forEach { rMode ->
+                OsflSegChip(
+                    label = rMode.label,
+                    selected = settings.tradeRiskMode == rMode,
+                    onClick = { onSelectRiskMode(rMode) },
+                    compact = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("risk_mode_${rMode.wire}"),
+                )
+            }
+        }
+
         HorizontalDivider(color = OsflTheme.colors.line)
 
         if (settings.tradeMode == TradeMode.LIVE) {
@@ -414,7 +447,7 @@ private fun TradeModeCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (settings.useBinanceTestnet) "Binance Futures Testnet" else "Binance USD-M Live",
+                        text = "Binance USD-M Futures (Mainnet)",
                         style = MaterialTheme.typography.titleSmall,
                         color = OsflTheme.colors.fg,
                     )
@@ -452,7 +485,7 @@ private fun TradeModeCard(
                         color = OsflTheme.colors.fg,
                     )
                     Text(
-                        text = "$${formatUsdt(settings.paperBalanceUsdt)} USDT (simulated with live prices)",
+                        text = "$${formatUsdt(settings.paperBalanceUsdt)} USDT (live Binance USD-M Futures)",
                         style = MaterialTheme.typography.bodySmall,
                         color = OsflTheme.colors.longAccent,
                     )
@@ -541,9 +574,11 @@ private fun OpenTradeCard(
     onCloseTrade: () -> Unit,
 ) {
     val px: (Double) -> String = { OsflEngine.fmtPx(it, trade.dp) }
+    val usesLiq = trade.notes?.contains("Liquidity", ignoreCase = true) == true
+    val isShort = trade.side == "short"
     val liveTick = if (isChartExpanded) chartFeed.candles.lastOrNull()?.c ?: trade.lastPrice else trade.lastPrice
     val liveUnrealized = if (isChartExpanded && chartFeed.candles.isNotEmpty()) {
-        TradeManager.computeShortPnlUsdt(trade.entryPrice, liveTick, trade.quantity)
+        TradeManager.computeTradePnlUsdt(trade.side, trade.entryPrice, liveTick, trade.quantity)
     } else {
         trade.unrealizedPnlUsdt
     }
@@ -579,10 +614,10 @@ private fun OpenTradeCard(
                 color = OsflTheme.colors.fg,
             )
             Text(
-                text = "${trade.tf} SHORT",
+                text = "${trade.tf} ${trade.side.uppercase()}",
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Medium,
-                color = OsflTheme.colors.shortAccent,
+                color = if (isShort) OsflTheme.colors.shortAccent else OsflTheme.colors.longAccent,
             )
             Spacer(modifier = Modifier.weight(1f))
             Text(
@@ -600,8 +635,8 @@ private fun OpenTradeCard(
         ) {
             TradeMetric("Entry", px(trade.entryPrice))
             TradeMetric("Live", px(liveTick))
-            TradeMetric("Stop", px(trade.slPrice), OsflTheme.colors.shortAccent)
-            TradeMetric("2R TP", px(trade.tpPrice), OsflTheme.colors.longAccent)
+            TradeMetric(if (usesLiq) "Liq SL" else "Stop", px(trade.slPrice), OsflTheme.colors.shortAccent)
+            TradeMetric(if (usesLiq) "Liq TP" else "2R TP", px(trade.tpPrice), OsflTheme.colors.longAccent)
             TradeMetric("Margin", "$${formatUsdt(trade.marginUsdt)} (${trade.leverage}x)")
         }
 
@@ -671,14 +706,15 @@ private fun ClosedTradeCard(
     onOpenSetup: () -> Unit,
 ) {
     val px: (Double) -> String = { OsflEngine.fmtPx(it, trade.dp) }
+    val usesLiq = trade.notes?.contains("Liquidity", ignoreCase = true) == true
     val badgeColor = when (trade.status) {
         TradeEntity.STATUS_WIN_TP -> OsflTheme.colors.longAccent
         TradeEntity.STATUS_LOSS_SL -> OsflTheme.colors.shortAccent
         else -> OsflTheme.colors.muted
     }
     val statusLabel = when (trade.status) {
-        TradeEntity.STATUS_WIN_TP -> "WIN 2R"
-        TradeEntity.STATUS_LOSS_SL -> "STOP SL"
+        TradeEntity.STATUS_WIN_TP -> if (usesLiq) "WIN LIQ" else "WIN 2R"
+        TradeEntity.STATUS_LOSS_SL -> if (usesLiq) "LIQ SL" else "STOP SL"
         else -> "CLOSED"
     }
 
@@ -703,7 +739,7 @@ private fun ClosedTradeCard(
                 color = badgeColor,
             )
             Text(
-                text = "${trade.symbol} · ${trade.tf} SHORT",
+                text = "${trade.symbol} · ${trade.tf} ${trade.side.uppercase()}",
                 style = MaterialTheme.typography.titleSmall,
                 color = OsflTheme.colors.fg,
             )
@@ -815,24 +851,22 @@ private fun EmptyTradesBox(
 
 @Composable
 private fun BinanceApiKeyPromptDialog(
-    initialUseTestnet: Boolean,
     onDismiss: () -> Unit,
-    onSave: (String, String, Boolean) -> Unit,
+    onSave: (String, String) -> Unit,
 ) {
     var apiKey by remember { mutableStateOf("") }
     var apiSecret by remember { mutableStateOf("") }
     var showSecret by remember { mutableStateOf(false) }
-    var useTestnet by remember { mutableStateOf(initialUseTestnet) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = OsflTheme.colors.surface,
         titleContentColor = OsflTheme.colors.fg,
-        title = { Text("Configure Binance API Keys") },
+        title = { Text("Configure Binance Mainnet Keys") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Keys are encrypted in Android Keystore on this device and used only to sign Binance USD-M Futures orders.",
+                    text = "Keys are encrypted in Android Keystore and connect strictly to Binance USD-M Futures Mainnet (fapi.binance.com).",
                     style = MaterialTheme.typography.bodySmall,
                     color = OsflTheme.colors.muted,
                 )
@@ -866,32 +900,11 @@ private fun BinanceApiKeyPromptDialog(
                         .fillMaxWidth()
                         .testTag("dialog_api_secret_input"),
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Use Binance Futures Testnet",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = OsflTheme.colors.fg,
-                    )
-                    Switch(
-                        checked = useTestnet,
-                        onCheckedChange = { useTestnet = it },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = OsflTheme.colors.onLong,
-                            checkedTrackColor = OsflTheme.colors.longAccent,
-                            uncheckedThumbColor = OsflTheme.colors.muted,
-                            uncheckedTrackColor = OsflTheme.colors.surfaceElevated,
-                        ),
-                    )
-                }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onSave(apiKey, apiSecret, useTestnet) },
+                onClick = { onSave(apiKey, apiSecret) },
                 enabled = apiKey.isNotBlank() && apiSecret.isNotBlank(),
                 modifier = Modifier.testTag("dialog_save_keys_btn"),
                 colors = ButtonDefaults.buttonColors(

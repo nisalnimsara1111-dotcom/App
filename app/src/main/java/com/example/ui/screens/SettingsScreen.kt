@@ -48,6 +48,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.preferences.NotifyGradeFilter
 import com.example.data.preferences.SettingsStore
@@ -70,6 +72,10 @@ fun SettingsScreen(
     val tradingStatus by viewModel.tradingRuntimeStatus.collectAsStateWithLifecycle()
     val loadedCreds by viewModel.loadedCredentials.collectAsStateWithLifecycle()
     val context = LocalContext.current
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.onScreenResumed()
+    }
 
     var editingQuietStart by remember { mutableStateOf(false) }
     var editingQuietEnd by remember { mutableStateOf(false) }
@@ -159,11 +165,11 @@ fun SettingsScreen(
                     initialApiKey = loadedCreds.first,
                     initialApiSecret = loadedCreds.second,
                     onSetTradeMode = viewModel::setTradeMode,
+                    onSetTradeRiskMode = viewModel::setTradeRiskMode,
                     onSetMarginPerTrade = viewModel::setMarginPerTradeUsdt,
                     onSetLeverage = viewModel::setTradeLeverage,
                     onSetMaxConcurrent = viewModel::setMaxConcurrentTrades,
                     onSetSellOnly = viewModel::setSellOnlyTrades,
-                    onSetTestnet = viewModel::setUseBinanceTestnet,
                     onSaveAndVerifyKeys = viewModel::saveAndVerifyApiKeys,
                     onClearKeys = viewModel::clearApiKeys,
                     onResetPaperWallet = viewModel::resetPaperWallet,

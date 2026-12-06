@@ -12,7 +12,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class KeystoreCrypto @Inject constructor() {
+open class KeystoreCrypto @Inject constructor() {
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -32,7 +32,7 @@ class KeystoreCrypto @Inject constructor() {
         return keyGen.generateKey()
     }
 
-    fun encrypt(plainText: String): String {
+    open fun encrypt(plainText: String): String {
         if (plainText.isEmpty()) return ""
         return runCatching {
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -45,7 +45,7 @@ class KeystoreCrypto @Inject constructor() {
         }.getOrDefault("")
     }
 
-    fun decrypt(cipherText: String): String {
+    open fun decrypt(cipherText: String): String {
         if (cipherText.isBlank() || !cipherText.contains(":")) return ""
         return runCatching {
             val parts = cipherText.split(":", limit = 2)

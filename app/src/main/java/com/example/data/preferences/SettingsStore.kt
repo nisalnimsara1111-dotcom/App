@@ -46,6 +46,18 @@ enum class TradeMode(val wire: String, val label: String) {
     }
 }
 
+enum class TradeRiskMode(val wire: String, val label: String) {
+    PREV_LIQUIDITY("prev_liq", "Prev Liquidity"),
+    FIXED_2R("fixed_2r", "1:2 R:R");
+
+    companion object {
+        fun fromWire(value: String?): TradeRiskMode = when (value?.lowercase()) {
+            "fixed_2r" -> FIXED_2R
+            else -> PREV_LIQUIDITY
+        }
+    }
+}
+
 data class UserSettings(
     val selectedTfs: Set<String> = setOf("15m"),
     val sideFilter: String = "all",
@@ -73,6 +85,7 @@ data class UserSettings(
     val paperBalanceUsdt: Double = 100.0,
     val useBinanceTestnet: Boolean = false,
     val hasApiKeys: Boolean = false,
+    val tradeRiskMode: TradeRiskMode = TradeRiskMode.PREV_LIQUIDITY,
 )
 
 data class BinanceCredentials(
@@ -116,6 +129,7 @@ class SettingsStore @Inject constructor(
         val USE_BINANCE_TESTNET = booleanPreferencesKey("use_binance_testnet")
         val ENC_API_KEY = stringPreferencesKey("enc_binance_api_key")
         val ENC_API_SECRET = stringPreferencesKey("enc_binance_api_secret")
+        val TRADE_RISK_MODE = stringPreferencesKey("trade_risk_mode")
     }
 
     val settingsFlow: Flow<UserSettings> = context.osflDataStore.data.map { prefs ->
@@ -147,8 +161,9 @@ class SettingsStore @Inject constructor(
             maxConcurrentTrades = (prefs[Keys.MAX_CONCURRENT_TRADES] ?: 2).coerceIn(1, 5),
             sellOnlyTrades = prefs[Keys.SELL_ONLY_TRADES] ?: true,
             paperBalanceUsdt = prefs[Keys.PAPER_BALANCE_USDT] ?: 100.0,
-            useBinanceTestnet = prefs[Keys.USE_BINANCE_TESTNET] ?: false,
+            useBinanceTestnet = false,
             hasApiKeys = encKey.isNotBlank() && encSecret.isNotBlank(),
+            tradeRiskMode = TradeRiskMode.fromWire(prefs[Keys.TRADE_RISK_MODE]),
         )
     }
 
@@ -237,7 +252,8 @@ class SettingsStore @Inject constructor(
         context.osflDataStore.edit { it[Keys.MAX_CONCURRENT_TRADES] = max.coerceIn(1, 5) }
     }
     suspend fun setSellOnlyTrades(sellOnly: Boolean) = updateBool(Keys.SELL_ONLY_TRADES, sellOnly)
-    suspend fun setUseBinanceTestnet(testnet: Boolean) = updateBool(Keys.USE_BINANCE_TESTNET, testnet)
+    suspend fun setTradeRiskMode(mode: TradeRiskMode) = updateString(Keys.TRADE_RISK_MODE, mode.wire)
+    suspend fun setUseBinanceTestnet(@Suppress("UNUSED_PARAMETER") testnet: Boolean) = updateBool(Keys.USE_BINANCE_TESTNET, false)
     suspend fun adjustPaperBalance(deltaUsdt: Double) {
         context.osflDataStore.edit { prefs ->
             val current = prefs[Keys.PAPER_BALANCE_USDT] ?: 100.0

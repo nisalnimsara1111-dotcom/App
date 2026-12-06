@@ -75,6 +75,8 @@ data class TradeChartOverlay(
     val livePrice: Double,
     val isShort: Boolean = true,
     val isOpen: Boolean = true,
+    val slLabel: String = "STOP",
+    val tpLabel: String = "2R TP",
 )
 
 @Composable
@@ -274,6 +276,8 @@ fun CandlestickChart(
                         s.rangeHigh,
                         s.sl,
                         s.tp,
+                        s.liqSl,
+                        s.liqTp,
                         s.ifvg?.tp,
                         s.ifvg?.sl,
                         s.breaker?.tp,
@@ -516,6 +520,47 @@ fun CandlestickChart(
                     }
                 }
             }
+
+            // Previous liquidity SL / TP lines + pool anchor markers
+            if (setup != null && overlays.liq) {
+                val liqDash = PathEffect.dashPathEffect(floatArrayOf(12f, 5f, 3f, 5f))
+                setup.liqSl?.let { lSl ->
+                    val ySl = yOf(lSl)
+                    val anchorIdx = (setup.liqSlIndex ?: setup.poolIndex).coerceIn(0, candles.lastIndex)
+                    val ax = xOf(anchorIdx)
+                    drawLine(
+                        color = OsflShort.copy(alpha = 0.90f),
+                        start = Offset(ax, ySl),
+                        end = Offset(plotX + plotW, ySl),
+                        strokeWidth = 2.0f,
+                        pathEffect = liqDash,
+                    )
+                    drawCircle(
+                        color = OsflShort,
+                        radius = 5f,
+                        center = Offset(ax, ySl),
+                        style = Stroke(width = 2.2f),
+                    )
+                }
+                setup.liqTp?.let { lTp ->
+                    val yTp = yOf(lTp)
+                    val anchorIdx = (setup.liqTpIndex ?: setup.sweepIndex).coerceIn(0, candles.lastIndex)
+                    val ax = xOf(anchorIdx)
+                    drawLine(
+                        color = OsflLong.copy(alpha = 0.90f),
+                        start = Offset(ax, yTp),
+                        end = Offset(plotX + plotW, yTp),
+                        strokeWidth = 2.0f,
+                        pathEffect = liqDash,
+                    )
+                    drawCircle(
+                        color = OsflLong,
+                        radius = 5f,
+                        center = Offset(ax, yTp),
+                        style = Stroke(width = 2.2f),
+                    )
+                }
+            }
         }
 
         // Volume histogram
@@ -568,25 +613,40 @@ fun CandlestickChart(
             ti += step
         }
 
-        // Right-axis R:R tags (collision-avoiding)
-        if (overlays.rr) {
+        // Right-axis R:R & Previous Liquidity tags (collision-avoiding)
+        if (overlays.rr || overlays.liq) {
             data class TagItem(val y: Float, val text: String, val color: Color)
             val tags = mutableListOf<TagItem>()
-            setup?.ifvg?.let { leg ->
-                tags += TagItem(yOf(leg.entry), "IFVG", OsflFg)
-                tags += TagItem(yOf(leg.sl), "STOP", OsflShort)
-                tags += TagItem(yOf(leg.tp), "2R IFVG", OsflLong)
+            val liqSlPx = if (overlays.liq) setup?.liqSl else null
+            if (overlays.rr) {
+                setup?.ifvg?.let { leg ->
+                    tags += TagItem(yOf(leg.entry), "IFVG", OsflFg)
+                    if (liqSlPx == null || abs(liqSlPx - leg.sl) > 1e-12) {
+                        tags += TagItem(yOf(leg.sl), "STOP", OsflShort)
+                    }
+                    tags += TagItem(yOf(leg.tp), "2R IFVG", OsflLong)
+                }
+                setup?.breaker?.let { leg ->
+                    tags += TagItem(yOf(leg.entry), "BRK", OsflFg)
+                    if (setup.ifvg == null && (liqSlPx == null || abs(liqSlPx - leg.sl) > 1e-12)) {
+                        tags += TagItem(yOf(leg.sl), "STOP", OsflShort)
+                    }
+                    tags += TagItem(yOf(leg.tp), "2R BRK", OsflLong)
+                }
+                tradeOverlay?.let { t ->
+                    tags += TagItem(yOf(t.entryPrice), "FILL", OsflFg)
+                    if (setup == null) {
+                        tags += TagItem(yOf(t.slPrice), t.slLabel, OsflShort)
+                        tags += TagItem(yOf(t.tpPrice), t.tpLabel, OsflLong)
+                    }
+                }
             }
-            setup?.breaker?.let { leg ->
-                tags += TagItem(yOf(leg.entry), "BRK", OsflFg)
-                if (setup.ifvg == null) tags += TagItem(yOf(leg.sl), "STOP", OsflShort)
-                tags += TagItem(yOf(leg.tp), "2R BRK", OsflLong)
-            }
-            tradeOverlay?.let { t ->
-                tags += TagItem(yOf(t.entryPrice), "FILL", OsflFg)
-                if (setup == null) {
-                    tags += TagItem(yOf(t.slPrice), "STOP", OsflShort)
-                    tags += TagItem(yOf(t.tpPrice), "2R TP", OsflLong)
+            if (setup != null && overlays.liq) {
+                setup.liqSl?.let { lSl ->
+                    tags += TagItem(yOf(lSl), "LIQ SL", OsflShort)
+                }
+                setup.liqTp?.let { lTp ->
+                    tags += TagItem(yOf(lTp), "LIQ TP", OsflLong)
                 }
             }
             tags.sortBy { it.y }

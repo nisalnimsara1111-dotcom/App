@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.TradeEntity
 import com.example.data.preferences.TradeMode
+import com.example.data.preferences.TradeRiskMode
 import com.example.data.preferences.UserSettings
 import com.example.data.trading.TradeManager
 import com.example.domain.engine.OsflEngine
@@ -146,13 +147,16 @@ fun SetupDetailScreen(
 
         val liveSpot = state.candles.lastOrNull()?.c ?: state.activeTrade?.lastPrice ?: setup.entry
         val tradeOverlay = state.activeTrade?.let { trade ->
+            val usesLiq = trade.notes?.contains("Liquidity", ignoreCase = true) == true
             TradeChartOverlay(
                 entryPrice = trade.entryPrice,
                 slPrice = trade.slPrice,
                 tpPrice = trade.tpPrice,
                 livePrice = liveSpot,
-                isShort = true,
+                isShort = trade.side == "short",
                 isOpen = trade.isOpen,
+                slLabel = if (usesLiq) "LIQ SL" else "STOP",
+                tpLabel = if (usesLiq) "LIQ TP" else "2R TP",
             )
         }
 
@@ -271,6 +275,7 @@ private fun OverlayToolbar(
         OsflSegChip("Breaker", overlays.breaker, { onToggleOverlay("breaker") }, compact = true, modifier = Modifier.testTag("ov_breaker"))
         OsflSegChip("Hunt", overlays.hunt, { onToggleOverlay("hunt") }, compact = true, modifier = Modifier.testTag("ov_hunt"))
         OsflSegChip("1:2", overlays.rr, { onToggleOverlay("rr") }, compact = true, modifier = Modifier.testTag("ov_rr"))
+        OsflSegChip("Liq SL/TP", overlays.liq, { onToggleOverlay("liq") }, compact = true, modifier = Modifier.testTag("ov_liq"))
         OsflSegChip("Volume", overlays.volume, { onToggleOverlay("volume") }, compact = true, modifier = Modifier.testTag("ov_volume"))
         OsflSegChip("Fit model", fitMode == ChartFitMode.MODEL, { onSetFitMode(ChartFitMode.MODEL) }, compact = true, modifier = Modifier.testTag("fit_model"))
         OsflSegChip("Fit price", fitMode == ChartFitMode.PRICE, { onSetFitMode(ChartFitMode.PRICE) }, compact = true, modifier = Modifier.testTag("fit_price"))
@@ -329,6 +334,32 @@ private fun SetupChecklistRail(
                 "IFVG ${px(setup.ifvg.tp)} · Breaker ${px(setup.breaker.tp)}"
             } else {
                 "Target ${px(setup.tp)}"
+            },
+        ),
+        CheckRow(
+            ok = setup.liqSl != null,
+            name = "SL · Prev Liquidity",
+            detail = run {
+                val slVal = setup.liqSl ?: setup.sl
+                val poolLabel = if (setup.side == SetupSide.SHORT) "protected BSL high" else "protected SSL low"
+                if (setup.liqSl != null && kotlin.math.abs(slVal - setup.sl) > 1e-12) {
+                    "Above $poolLabel ${px(slVal)}"
+                } else {
+                    "Anchored at swept liquidity ${px(slVal)}"
+                }
+            },
+        ),
+        CheckRow(
+            ok = setup.liqTp != null,
+            name = "TP · Prev Liquidity",
+            detail = run {
+                val slVal = setup.liqSl ?: setup.sl
+                val tpVal = setup.liqTp ?: setup.tp
+                val risk = kotlin.math.abs(slVal - setup.entry)
+                val reward = kotlin.math.abs(setup.entry - tpVal)
+                val rrStr = if (risk > 0.0) String.format(Locale.US, " (%.2fR)", reward / risk) else ""
+                val poolLabel = if (setup.side == SetupSide.SHORT) "opposing SSL pool" else "opposing BSL pool"
+                "Prior $poolLabel ${px(tpVal)}$rrStr"
             },
         ),
         CheckRow(
@@ -407,10 +438,17 @@ private fun SetupChecklistRail(
             LevelBox("2R", px(setup.tp), Modifier.weight(1f))
             LevelBox("GRADE", "${setup.grade.wire} ${setup.side.wire}", Modifier.weight(1f))
         }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            LevelBox("LIQ SL", px(setup.liqSl ?: setup.sl), Modifier.weight(1f))
+            LevelBox("LIQ TP", px(setup.liqTp ?: setup.tp), Modifier.weight(1f))
+        }
 
         if (activeTrade != null) {
             val livePnl = if (activeTrade.isOpen) {
-                TradeManager.computeShortPnlUsdt(activeTrade.entryPrice, liveSpotPrice, activeTrade.quantity)
+                TradeManager.computeTradePnlUsdt(activeTrade.side, activeTrade.entryPrice, liveSpotPrice, activeTrade.quantity)
             } else {
                 activeTrade.realizedPnlUsdt
             }
@@ -435,7 +473,7 @@ private fun SetupChecklistRail(
                         color = OsflTheme.colors.faint,
                     )
                     Text(
-                        text = "Fill ${px(activeTrade.entryPrice)} · Spot ${px(liveSpotPrice)}",
+                        text = "Fill ${px(activeTrade.entryPrice)} · Futures ${px(liveSpotPrice)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = OsflTheme.colors.fg,
                     )
@@ -453,11 +491,12 @@ private fun SetupChecklistRail(
             val sellBlocked = settings.sellOnlyTrades && setup.side != SetupSide.SHORT
             val modeOff = settings.tradeMode == TradeMode.OFF
             val canTrade = !modeOff && !sellBlocked && !isSubmittingTrade
+            val riskTag = if (settings.tradeRiskMode == TradeRiskMode.PREV_LIQUIDITY) "Liq SL/TP" else "1:2"
             val actionLabel = when {
                 modeOff -> "Trading Off (Enable Paper/Live)"
                 sellBlocked -> "Sell-Only Rule (Long Disabled)"
                 isSubmittingTrade -> "Submitting ${settings.tradeMode.label}..."
-                else -> "${settings.tradeMode.label} ${setup.side.display} ($${String.format(Locale.US, "%.2f", settings.marginPerTradeUsdt)} · ${settings.tradeLeverage}x)"
+                else -> "${settings.tradeMode.label} ${setup.side.display} ($${String.format(Locale.US, "%.2f", settings.marginPerTradeUsdt)} · ${settings.tradeLeverage}x · $riskTag)"
             }
             Button(
                 onClick = onExecuteTrade,

@@ -493,6 +493,25 @@ object OsflEngine {
             val primarySl = ifvg?.sl ?: breaker!!.sl
             val primaryTp = ifvg?.tp ?: breaker!!.tp
             val primaryEntryIdx = ifvg?.entryIndex ?: breaker!!.entryIndex
+            val liqSlPivot = resolvePreviousLiquiditySl(
+                side = side,
+                pivots = piv,
+                pool = pool,
+                sweepIndex = s,
+                entry = primaryEntry,
+                baseSl = primarySl,
+                atrVal = atrVal,
+            )
+            val liqTpPivot = resolvePreviousLiquidityTp(
+                side = side,
+                candles = candles,
+                pivots = piv,
+                sweepIndex = s,
+                entry = primaryEntry,
+                liqSl = liqSlPivot.price,
+                atrVal = atrVal,
+                rangeFrom = rangeFrom,
+            )
 
             val id = if (isSample) "sample" else setupId(symbol, tf, side, bar.t)
             setups.add(
@@ -523,6 +542,10 @@ object OsflEngine {
                     vol = vol,
                     dp = dp,
                     isSample = isSample,
+                    liqSl = liqSlPivot.price,
+                    liqSlIndex = liqSlPivot.i,
+                    liqTp = liqTpPivot.price,
+                    liqTpIndex = liqTpPivot.i,
                 ),
             )
         }
@@ -685,6 +708,86 @@ object OsflEngine {
             a >= 1.0 -> 4
             a >= 0.01 -> 6
             else -> 8
+        }
+    }
+
+    fun resolvePreviousLiquiditySl(
+        side: SetupSide,
+        pivots: Pivots,
+        pool: Pivot,
+        sweepIndex: Int,
+        entry: Double,
+        baseSl: Double,
+        atrVal: Double,
+    ): Pivot {
+        val lookbackStart = max(0, sweepIndex - 120)
+        return if (side == SetupSide.SHORT) {
+            val baseRisk = max(baseSl - entry, atrVal * 0.25)
+            val maxAllowedSl = baseSl + max(atrVal * 3.0, baseRisk * 1.5)
+            val protectedPrev = pivots.highs
+                .filter { p -> p.i in lookbackStart until sweepIndex && p.price > baseSl && p.price <= maxAllowedSl }
+                .minByOrNull { it.price }
+            protectedPrev ?: if (pool.price >= baseSl) pool else Pivot(pool.i, baseSl)
+        } else {
+            val baseRisk = max(entry - baseSl, atrVal * 0.25)
+            val minAllowedSl = baseSl - max(atrVal * 3.0, baseRisk * 1.5)
+            val protectedPrev = pivots.lows
+                .filter { p -> p.i in lookbackStart until sweepIndex && p.price < baseSl && p.price >= minAllowedSl }
+                .maxByOrNull { it.price }
+            protectedPrev ?: if (pool.price <= baseSl) pool else Pivot(pool.i, baseSl)
+        }
+    }
+
+    fun resolvePreviousLiquidityTp(
+        side: SetupSide,
+        candles: List<Candle>,
+        pivots: Pivots,
+        sweepIndex: Int,
+        entry: Double,
+        liqSl: Double,
+        atrVal: Double,
+        rangeFrom: Int,
+    ): Pivot {
+        val lookbackStart = max(0, sweepIndex - 120)
+        val risk = max(abs(liqSl - entry), atrVal * 0.05)
+        if (side == SetupSide.SHORT) {
+            val lows = pivots.lows.filter { p -> p.i in lookbackStart until sweepIndex && p.price < entry }
+            val fullR = lows.filter { entry - it.price >= risk }.maxByOrNull { it.price }
+            if (fullR != null) return fullR
+            val partialR = lows.filter { entry - it.price >= risk * 0.5 }.minByOrNull { it.price }
+            if (partialR != null) return partialR
+
+            var bestIdx = -1
+            var bestLow = Double.POSITIVE_INFINITY
+            for (i in max(0, rangeFrom) until sweepIndex) {
+                if (candles[i].l < bestLow) {
+                    bestLow = candles[i].l
+                    bestIdx = i
+                }
+            }
+            if (bestIdx >= 0 && bestLow < entry && (entry - bestLow) >= risk * 0.5) {
+                return Pivot(bestIdx, bestLow)
+            }
+            return Pivot(sweepIndex, entry - 2.0 * risk)
+        } else {
+            val highs = pivots.highs.filter { p -> p.i in lookbackStart until sweepIndex && p.price > entry }
+            val fullR = highs.filter { it.price - entry >= risk }.minByOrNull { it.price }
+            if (fullR != null) return fullR
+            val partialR = highs.filter { it.price - entry >= risk * 0.5 }.maxByOrNull { it.price }
+            if (partialR != null) return partialR
+
+            var bestIdx = -1
+            var bestHigh = Double.NEGATIVE_INFINITY
+            for (i in max(0, rangeFrom) until sweepIndex) {
+                if (candles[i].h > bestHigh) {
+                    bestHigh = candles[i].h
+                    bestIdx = i
+                }
+            }
+            if (bestIdx >= 0 && bestHigh > entry && (bestHigh - entry) >= risk * 0.5) {
+                return Pivot(bestIdx, bestHigh)
+            }
+            return Pivot(sweepIndex, entry + 2.0 * risk)
         }
     }
 

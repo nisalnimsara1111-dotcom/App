@@ -115,7 +115,17 @@ data class TradeSetup(
     val vol: Double = 0.0,
     val dp: Int = 2,
     val isSample: Boolean = false,
-)
+    val liqSl: Double? = null,
+    val liqSlIndex: Int? = null,
+    val liqTp: Double? = null,
+    val liqTpIndex: Int? = null,
+) {
+    fun effectiveSl(usePrevLiquidity: Boolean): Double =
+        if (usePrevLiquidity) (liqSl ?: sl) else sl
+
+    fun effectiveTp(usePrevLiquidity: Boolean): Double =
+        if (usePrevLiquidity) (liqTp ?: tp) else tp
+}
 
 data class SymbolCandidate(
     val symbol: String,

@@ -44,6 +44,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.preferences.SettingsStore
 import com.example.data.preferences.TradeMode
+import com.example.data.preferences.TradeRiskMode
 import com.example.data.preferences.UserSettings
 import com.example.data.trading.TradingRuntimeStatus
 import com.example.ui.components.ApiErrorDiagnosticBanner
@@ -58,11 +59,11 @@ fun TradingSettingsSection(
     initialApiKey: String,
     initialApiSecret: String,
     onSetTradeMode: (TradeMode) -> Unit,
+    onSetTradeRiskMode: (TradeRiskMode) -> Unit,
     onSetMarginPerTrade: (Double) -> Unit,
     onSetLeverage: (Int) -> Unit,
     onSetMaxConcurrent: (Int) -> Unit,
     onSetSellOnly: (Boolean) -> Unit,
-    onSetTestnet: (Boolean) -> Unit,
     onSaveAndVerifyKeys: (String, String) -> Unit,
     onClearKeys: () -> Unit,
     onResetPaperWallet: () -> Unit,
@@ -259,6 +260,39 @@ fun TradingSettingsSection(
 
         HorizontalDivider(color = OsflTheme.colors.line)
 
+        // SL / TP target rule (Prev Liquidity vs 1:2 R:R)
+        Text(
+            text = "SL / TP target rule",
+            style = MaterialTheme.typography.titleSmall,
+            color = OsflTheme.colors.fg,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TradeRiskMode.entries.forEach { rMode ->
+                OsflSegChip(
+                    label = rMode.label,
+                    selected = settings.tradeRiskMode == rMode,
+                    onClick = { onSetTradeRiskMode(rMode) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_risk_mode_${rMode.wire}"),
+                )
+            }
+        }
+        Text(
+            text = if (settings.tradeRiskMode == TradeRiskMode.PREV_LIQUIDITY) {
+                "Stop places above/below prior protected swing liquidity; TP targets prior opposing SSL/BSL liquidity."
+            } else {
+                "Stop places at the sweep extreme; TP targets fixed 1:2 risk-to-reward."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = OsflTheme.colors.muted,
+        )
+
+        HorizontalDivider(color = OsflTheme.colors.line)
+
         // Paper balance reset
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -267,7 +301,7 @@ fun TradingSettingsSection(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Paper wallet",
+                    text = "Paper wallet (Binance USD-M Futures prices)",
                     style = MaterialTheme.typography.titleSmall,
                     color = OsflTheme.colors.fg,
                 )
@@ -326,33 +360,16 @@ fun TradingSettingsSection(
                 .testTag("settings_api_secret_input"),
         )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Use Binance Futures Testnet",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = OsflTheme.colors.fg,
-                )
-                Text(
-                    text = "Route live API calls to testnet.binancefuture.com",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = OsflTheme.colors.muted,
-                )
-            }
-            Switch(
-                checked = settings.useBinanceTestnet,
-                onCheckedChange = onSetTestnet,
-                modifier = Modifier.testTag("settings_testnet_switch"),
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = OsflTheme.colors.onLong,
-                    checkedTrackColor = OsflTheme.colors.longAccent,
-                    uncheckedThumbColor = OsflTheme.colors.muted,
-                    uncheckedTrackColor = OsflTheme.colors.surfaceElevated,
-                ),
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Network: Binance USD-M Futures Mainnet",
+                style = MaterialTheme.typography.titleSmall,
+                color = OsflTheme.colors.fg,
+            )
+            Text(
+                text = "Both Live execution and Paper simulation use fapi.binance.com & fstream.binance.com.",
+                style = MaterialTheme.typography.bodySmall,
+                color = OsflTheme.colors.muted,
             )
         }
 
@@ -362,7 +379,7 @@ fun TradingSettingsSection(
         ) {
             Button(
                 onClick = { onSaveAndVerifyKeys(apiKeyInput, apiSecretInput) },
-                enabled = apiKeyInput.isNotBlank() && apiSecretInput.isNotBlank(),
+                enabled = apiKeyInput.isNotBlank() && apiSecretInput.isNotBlank() && !runtimeStatus.isVerifyingCredentials,
                 modifier = Modifier
                     .weight(1f)
                     .testTag("settings_save_verify_keys_btn"),
@@ -372,7 +389,10 @@ fun TradingSettingsSection(
                     contentColor = OsflTheme.colors.onLong,
                 ),
             ) {
-                Text("Save & Verify Keys", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (runtimeStatus.isVerifyingCredentials) "Verifying…" else "Save & Verify Keys",
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
             if (settings.hasApiKeys) {
                 OutlinedButton(
@@ -397,6 +417,7 @@ fun TradingSettingsSection(
                 onRetry = onRetryVerifyKeys,
                 onRecheckIp = onRefreshPublicIp,
                 onDismiss = onDismissApiError,
+                isVerifying = runtimeStatus.isVerifyingCredentials,
             )
         } else if (!runtimeStatus.lastErrorMessage.isNullOrBlank()) {
             Text(

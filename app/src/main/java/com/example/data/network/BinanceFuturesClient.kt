@@ -177,12 +177,11 @@ class BinanceFuturesClient @Inject constructor(
     fun openKlineWebSocket(
         symbol: String,
         tf: String,
-        useTestnet: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") useTestnet: Boolean = false,
         listener: WebSocketListener,
     ): WebSocket {
-        val wsBase = if (useTestnet) WS_TESTNET_URL else WS_BASE_URL
         val request = Request.Builder()
-            .url("$wsBase/ws/${symbol.lowercase()}@kline_$tf")
+            .url("$WS_BASE_URL/ws/${symbol.lowercase()}@kline_$tf")
             .build()
         return okHttpClient.newWebSocket(request, listener)
     }
@@ -248,8 +247,8 @@ class BinanceFuturesClient @Inject constructor(
         return result
     }
 
-    private suspend fun <T> apiGet(path: String, useTestnet: Boolean, parser: (BufferedSource) -> T): T {
-        val base = if (useTestnet) TESTNET_URL else BASE_URL
+    private suspend fun <T> apiGet(path: String, @Suppress("UNUSED_PARAMETER") useTestnet: Boolean, parser: (BufferedSource) -> T): T {
+        val base = BASE_URL
         var lastStatus = 0
         for (attempt in 0 until 4) {
             val request = Request.Builder()

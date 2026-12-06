@@ -739,6 +739,12 @@ private fun SetupBookRow(
             MetricInline("Entry", OsflEngine.fmtPx(setup.entry, dp))
             MetricInline("Stop", OsflEngine.fmtPx(setup.sl, dp))
             MetricInline("2R", OsflEngine.fmtPx(setup.tp, dp), OsflTheme.colors.longAccent)
+            setup.liqSl?.let { lSl ->
+                MetricInline("Liq SL", OsflEngine.fmtPx(lSl, dp), OsflTheme.colors.shortAccent)
+            }
+            setup.liqTp?.let { lTp ->
+                MetricInline("Liq TP", OsflEngine.fmtPx(lTp, dp), OsflTheme.colors.longAccent)
+            }
             if (setup.ifvg != null) {
                 MetricInline("1st IFVG", OsflEngine.fmtPx(setup.ifvg.entry, dp))
             }

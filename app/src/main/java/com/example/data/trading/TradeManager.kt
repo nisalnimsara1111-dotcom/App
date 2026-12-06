@@ -9,6 +9,7 @@ import com.example.data.network.BinanceSignedClient
 import com.example.data.network.SymbolTradingRules
 import com.example.data.preferences.SettingsStore
 import com.example.data.preferences.TradeMode
+import com.example.data.preferences.TradeRiskMode
 import com.example.data.preferences.UserSettings
 import com.example.domain.model.SetupSide
 import com.example.domain.model.SetupStatus
@@ -41,14 +42,16 @@ data class TradingApiError(
     val rawMessage: String,
     val detectedPublicIp: String? = null,
     val isFetchingIp: Boolean = false,
+    val diagnosticHint: String? = null,
 )
 
 data class TradingRuntimeStatus(
     val liveBalanceUsdt: Double? = null,
-    val lastStatusMessage: String = "Paper mode uses live Binance prices.",
+    val lastStatusMessage: String = "Paper mode uses live Binance USD-M Futures prices.",
     val lastErrorMessage: String? = null,
     val apiError: TradingApiError? = null,
     val isRefreshingPrices: Boolean = false,
+    val isVerifyingCredentials: Boolean = false,
 )
 
 @Singleton
@@ -101,9 +104,7 @@ class TradeManager @Inject constructor(
         val needPrices = openPaper.isNotEmpty() || (settings.tradeMode != TradeMode.OFF && setups.isNotEmpty())
         val prices = if (needPrices) {
             runCatching {
-                binanceFuturesClient.fetchAllPrices(
-                    useTestnet = settings.tradeMode == TradeMode.LIVE && settings.useBinanceTestnet,
-                )
+                binanceFuturesClient.fetchAllPrices(useTestnet = false)
             }.getOrDefault(emptyMap())
         } else {
             emptyMap()
@@ -147,9 +148,7 @@ class TradeManager @Inject constructor(
             return@withLock Result.failure(IllegalStateException("Only SELL (Short) trades are enabled."))
         }
         val prices = runCatching {
-            binanceFuturesClient.fetchAllPrices(
-                useTestnet = settings.tradeMode == TradeMode.LIVE && settings.useBinanceTestnet,
-            )
+            binanceFuturesClient.fetchAllPrices(useTestnet = false)
         }.getOrElse {
             return@withLock Result.failure(it)
         }
@@ -205,7 +204,7 @@ class TradeManager @Inject constructor(
                 symbol = trade.symbol,
                 quantity = trade.quantity,
                 stepSize = stepSize,
-                useTestnet = settings.useBinanceTestnet,
+                useTestnet = false,
             ) ?: trade.lastPrice
             val pnl = computeShortPnlUsdt(trade.entryPrice, exitPrice, trade.quantity)
             osflDao.upsertTrade(
@@ -272,11 +271,12 @@ class TradeManager @Inject constructor(
         if (!creds.isConfigured) {
             return@withLock Result.failure(IllegalStateException("Enter Binance API key and secret first."))
         }
+        _runtimeStatus.update { it.copy(isVerifyingCredentials = true) }
         return@withLock runCatching {
             val bal = binanceSignedClient.fetchUsdtBalance(
                 apiKey = creds.apiKey,
                 apiSecret = creds.apiSecret,
-                useTestnet = settings.useBinanceTestnet,
+                useTestnet = false,
             )
             _runtimeStatus.update {
                 it.copy(
@@ -284,10 +284,12 @@ class TradeManager @Inject constructor(
                     lastStatusMessage = "API keys verified · Available ${String.format(java.util.Locale.US, "$%.2f", bal)} USDT",
                     lastErrorMessage = null,
                     apiError = null,
+                    isVerifyingCredentials = false,
                 )
             }
             bal
         }.onFailure { err ->
+            _runtimeStatus.update { it.copy(isVerifyingCredentials = false) }
             recordApiError(err, "Failed to verify Binance API keys")
         }
     }
@@ -322,10 +324,19 @@ class TradeManager @Inject constructor(
         val livePrice = cachedPrices[setup.symbol]
             ?: return Result.failure(IllegalStateException("Live price unavailable for ${setup.symbol}."))
 
-        // Short geometry validation against live market price
-        if (livePrice >= setup.sl || livePrice <= setup.tp) {
+        val usePrevLiq = settings.tradeRiskMode == TradeRiskMode.PREV_LIQUIDITY
+        val targetSl = setup.effectiveSl(usePrevLiq)
+        val targetTp = setup.effectiveTp(usePrevLiq)
+        val riskLabel = if (usePrevLiq) "Prev Liquidity" else "1:2 R:R"
+
+        val invalidGeometry = if (setup.side == SetupSide.SHORT) {
+            livePrice >= targetSl || livePrice <= targetTp
+        } else {
+            livePrice <= targetSl || livePrice >= targetTp
+        }
+        if (invalidGeometry) {
             return Result.failure(
-                IllegalStateException("Live price $livePrice is already outside SL (${setup.sl}) / 2R TP (${setup.tp})."),
+                IllegalStateException("Live price $livePrice is already outside $riskLabel SL ($targetSl) / TP ($targetTp)."),
             )
         }
 
@@ -352,8 +363,8 @@ class TradeManager @Inject constructor(
                 notionalUsdt = notional,
                 quantity = qty,
                 entryPrice = livePrice,
-                slPrice = setup.sl,
-                tpPrice = setup.tp,
+                slPrice = targetSl,
+                tpPrice = targetTp,
                 lastPrice = livePrice,
                 exitPrice = null,
                 realizedPnlUsdt = 0.0,
@@ -361,12 +372,12 @@ class TradeManager @Inject constructor(
                 dp = setup.dp,
                 openedAtMs = nowMs,
                 closedAtMs = null,
-                notes = "Paper fill at live price",
+                notes = "Paper · $riskLabel SL/TP",
             )
             osflDao.upsertTrade(trade)
             _runtimeStatus.update {
                 it.copy(
-                    lastStatusMessage = "Opened Paper SHORT ${setup.symbol} @ $livePrice ($${String.format(java.util.Locale.US, "%.2f", margin)} margin)",
+                    lastStatusMessage = "Opened Paper ${setup.side.alertUpper} ${setup.symbol} ($riskLabel) @ $livePrice",
                     lastErrorMessage = null,
                 )
             }
@@ -381,7 +392,7 @@ class TradeManager @Inject constructor(
 
             // Double-check live Binance positions so max 2 concurrent trades is strictly enforced
             val livePositions = runCatching {
-                binanceSignedClient.fetchOpenPositions(creds.apiKey, creds.apiSecret, settings.useBinanceTestnet)
+                binanceSignedClient.fetchOpenPositions(creds.apiKey, creds.apiSecret, useTestnet = false)
             }.getOrElse { err ->
                 recordApiError(err, "Failed to inspect live positions")
                 return Result.failure(err)
@@ -394,10 +405,13 @@ class TradeManager @Inject constructor(
                 )
             }
 
-            val rules = getOrFetchSymbolRules(setup.symbol, settings.useBinanceTestnet)
+            val rules = getOrFetchSymbolRules(setup.symbol, useTestnet = false)
                 ?: return Result.failure(IllegalStateException("Missing Binance precision filters for ${setup.symbol}."))
 
             return runCatching {
+                if (setup.side != SetupSide.SHORT) {
+                    throw IllegalStateException("Live mode currently executes SELL (Short) orders only.")
+                }
                 val exec = binanceSignedClient.placeSellShortBracketOrder(
                     apiKey = creds.apiKey,
                     apiSecret = creds.apiSecret,
@@ -406,9 +420,9 @@ class TradeManager @Inject constructor(
                     marginUsdt = margin,
                     leverage = leverage,
                     referencePrice = livePrice,
-                    slPrice = setup.sl,
-                    tpPrice = setup.tp,
-                    useTestnet = settings.useBinanceTestnet,
+                    slPrice = targetSl,
+                    tpPrice = targetTp,
+                    useTestnet = false,
                 )
                 val trade = TradeEntity(
                     id = tradeId,
@@ -424,8 +438,8 @@ class TradeManager @Inject constructor(
                     notionalUsdt = exec.executedQty * exec.avgPrice,
                     quantity = exec.executedQty,
                     entryPrice = exec.avgPrice,
-                    slPrice = setup.sl,
-                    tpPrice = setup.tp,
+                    slPrice = targetSl,
+                    tpPrice = targetTp,
                     lastPrice = exec.avgPrice,
                     exitPrice = null,
                     realizedPnlUsdt = 0.0,
@@ -436,7 +450,7 @@ class TradeManager @Inject constructor(
                     entryOrderId = exec.orderId,
                     slOrderId = exec.slOrderId,
                     tpOrderId = exec.tpOrderId,
-                    notes = exec.protectionWarning ?: "Live Binance SHORT",
+                    notes = exec.protectionWarning ?: "Live · $riskLabel SL/TP",
                 )
                 osflDao.upsertTrade(trade)
                 runCatching { syncLiveAccountAndPositions(settings) }
@@ -491,11 +505,12 @@ class TradeManager @Inject constructor(
     ) {
         for (trade in openPaper) {
             val livePrice = prices[trade.symbol] ?: continue
-            val hitSl = livePrice >= trade.slPrice
-            val hitTp = livePrice <= trade.tpPrice
+            val isShort = trade.side == SetupSide.SHORT.wire
+            val hitSl = if (isShort) livePrice >= trade.slPrice else livePrice <= trade.slPrice
+            val hitTp = if (isShort) livePrice <= trade.tpPrice else livePrice >= trade.tpPrice
             if (hitSl || hitTp) {
                 val exitPrice = livePrice
-                val pnl = computeShortPnlUsdt(trade.entryPrice, exitPrice, trade.quantity)
+                val pnl = computeTradePnlUsdt(trade.side, trade.entryPrice, exitPrice, trade.quantity)
                 val newStatus = if (hitSl) TradeEntity.STATUS_LOSS_SL else TradeEntity.STATUS_WIN_TP
                 osflDao.upsertTrade(
                     trade.copy(
@@ -509,7 +524,7 @@ class TradeManager @Inject constructor(
                 )
                 settingsStore.adjustPaperBalance(pnl)
             } else {
-                val uPnl = computeShortPnlUsdt(trade.entryPrice, livePrice, trade.quantity)
+                val uPnl = computeTradePnlUsdt(trade.side, trade.entryPrice, livePrice, trade.quantity)
                 osflDao.upsertTrade(
                     trade.copy(
                         lastPrice = livePrice,
@@ -523,8 +538,8 @@ class TradeManager @Inject constructor(
     private suspend fun syncLiveAccountAndPositions(settings: UserSettings) {
         val creds = settingsStore.getCredentials()
         if (!creds.isConfigured) return
-        val bal = binanceSignedClient.fetchUsdtBalance(creds.apiKey, creds.apiSecret, settings.useBinanceTestnet)
-        val positions = binanceSignedClient.fetchOpenPositions(creds.apiKey, creds.apiSecret, settings.useBinanceTestnet)
+        val bal = binanceSignedClient.fetchUsdtBalance(creds.apiKey, creds.apiSecret, useTestnet = false)
+        val positions = binanceSignedClient.fetchOpenPositions(creds.apiKey, creds.apiSecret, useTestnet = false)
         val posBySymbol = positions.associateBy { it.symbol }
 
         val openLive = osflDao.getOpenTradesByMode(TradeMode.LIVE.wire)
@@ -534,7 +549,7 @@ class TradeManager @Inject constructor(
             if (pos == null) {
                 // Position was closed on exchange (TP, SL, or manual on Binance)
                 val mark = runCatching {
-                    binanceFuturesClient.fetchAllPrices(settings.useBinanceTestnet)[trade.symbol]
+                    binanceFuturesClient.fetchAllPrices(useTestnet = false)[trade.symbol]
                 }.getOrNull() ?: trade.lastPrice
                 val hitTp = mark <= trade.tpPrice
                 val finalStatus = if (hitTp) TradeEntity.STATUS_WIN_TP else TradeEntity.STATUS_LOSS_SL
@@ -561,13 +576,20 @@ class TradeManager @Inject constructor(
                 )
             }
         }
-        _runtimeStatus.update { it.copy(liveBalanceUsdt = bal, apiError = null, lastErrorMessage = null) }
+        _runtimeStatus.update {
+            it.copy(
+                liveBalanceUsdt = bal,
+                lastStatusMessage = "Live connected · Available ${String.format(java.util.Locale.US, "$%.2f", bal)} USDT",
+                apiError = null,
+                lastErrorMessage = null,
+            )
+        }
     }
 
     private fun recordApiError(err: Throwable, fallbackMsg: String) {
         val classified = classifyApiError(err, cachedPublicIp, fallbackMsg)
-        val shouldLookupIp = (classified.kind == TradingApiErrorKind.IP_OR_PERMISSION_BLOCKED ||
-            classified.kind == TradingApiErrorKind.RESTRICTED_REGION) &&
+        val isIpOrPerm = classified.kind == TradingApiErrorKind.IP_OR_PERMISSION_BLOCKED
+        val shouldLookupIp = (isIpOrPerm || classified.kind == TradingApiErrorKind.RESTRICTED_REGION) &&
             classified.detectedPublicIp.isNullOrBlank()
         _runtimeStatus.update {
             it.copy(
@@ -575,9 +597,27 @@ class TradeManager @Inject constructor(
                 apiError = classified.copy(isFetchingIp = shouldLookupIp),
             )
         }
-        if (shouldLookupIp) {
+        if (shouldLookupIp || isIpOrPerm) {
             ipLookupScope.launch {
-                refreshPublicIpNow()
+                if (shouldLookupIp) {
+                    refreshPublicIpNow()
+                }
+                if (isIpOrPerm) {
+                    val settings = settingsStore.current()
+                    val creds = settingsStore.getCredentials()
+                    val hint = binanceSignedClient.diagnoseMinus2015Cause(
+                        apiKey = creds.apiKey,
+                        apiSecret = creds.apiSecret,
+                        useTestnet = false,
+                    )
+                    if (!hint.isNullOrBlank()) {
+                        _runtimeStatus.update { status ->
+                            status.copy(
+                                apiError = status.apiError?.copy(diagnosticHint = hint),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -637,6 +677,13 @@ class TradeManager @Inject constructor(
 
         fun computeShortPnlUsdt(entryPrice: Double, currentOrExitPrice: Double, quantity: Double): Double =
             (entryPrice - currentOrExitPrice) * quantity
+
+        fun computeTradePnlUsdt(side: String, entryPrice: Double, currentOrExitPrice: Double, quantity: Double): Double =
+            if (side == SetupSide.SHORT.wire) {
+                (entryPrice - currentOrExitPrice) * quantity
+            } else {
+                (currentOrExitPrice - entryPrice) * quantity
+            }
 
         fun formatSignedUsdt(pnl: Double): String {
             val sign = if (pnl >= 0.0) "+" else "-"

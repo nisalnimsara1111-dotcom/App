@@ -115,6 +115,7 @@ fun TradeInlineChartDrawer(
                 .fillMaxWidth()
                 .height(250.dp),
         ) {
+            val usesLiq = trade.notes?.contains("Liquidity", ignoreCase = true) == true
             CandlestickChart(
                 setup = null,
                 candles = feed.candles,
@@ -134,8 +135,10 @@ fun TradeInlineChartDrawer(
                     slPrice = trade.slPrice,
                     tpPrice = trade.tpPrice,
                     livePrice = liveSpot,
-                    isShort = true,
+                    isShort = trade.side == "short",
                     isOpen = trade.isOpen,
+                    slLabel = if (usesLiq) "LIQ SL" else "STOP",
+                    tpLabel = if (usesLiq) "LIQ TP" else "2R TP",
                 ),
                 chartKey = "trade_${trade.id}",
                 defaultVisibleCount = 60,

@@ -9,6 +9,7 @@ import com.example.data.network.BinanceFuturesClient
 import com.example.data.network.BinanceSignedClient
 import com.example.data.preferences.SettingsStore
 import com.example.data.preferences.TradeMode
+import com.example.data.preferences.TradeRiskMode
 import com.example.data.security.KeystoreCrypto
 import com.example.domain.engine.OsflEngine
 import com.example.domain.model.MacroWindow
@@ -28,6 +29,8 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -54,13 +57,20 @@ class TradeManagerTest {
         ]
     """.trimIndent()
 
+    @Volatile
+    private var mockBalanceSuccess: Boolean = false
+
     @Before
     fun setup() = runTest {
         context = ApplicationProvider.getApplicationContext()
         db = Room.inMemoryDatabaseBuilder(context, OsflDatabase::class.java)
             .allowMainThreadQueries()
             .build()
-        settingsStore = SettingsStore(context, KeystoreCrypto())
+        val testCrypto = object : KeystoreCrypto() {
+            override fun encrypt(plainText: String): String = "enc:$plainText"
+            override fun decrypt(cipherText: String): String = cipherText.removePrefix("enc:")
+        }
+        settingsStore = SettingsStore(context, testCrypto)
         settingsStore.setTradeMode(TradeMode.PAPER)
         settingsStore.setMarginPerTradeUsdt(0.50)
         settingsStore.setTradeLeverage(20)
@@ -82,13 +92,23 @@ class TradeManagerTest {
                             .message("OK")
                             .body("203.0.113.42".toResponseBody("text/plain".toMediaType()))
                             .build()
-                        req.url.encodedPath.contains("/fapi/v2/balance") -> Response.Builder()
-                            .request(req)
-                            .protocol(Protocol.HTTP_1_1)
-                            .code(400)
-                            .message("Bad Request")
-                            .body("""{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}""".toResponseBody("application/json".toMediaType()))
-                            .build()
+                        req.url.encodedPath.contains("/fapi/v2/balance") -> if (mockBalanceSuccess) {
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .body("""[{"asset":"USDT","balance":"42.50","availableBalance":"42.50"}]""".toResponseBody("application/json".toMediaType()))
+                                .build()
+                        } else {
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(400)
+                                .message("Bad Request")
+                                .body("""{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}""".toResponseBody("application/json".toMediaType()))
+                                .build()
+                        }
                         req.url.encodedPath.contains("ticker/price") -> Response.Builder()
                             .request(req)
                             .protocol(Protocol.HTTP_1_1)
@@ -227,12 +247,151 @@ class TradeManagerTest {
         assertEquals(-0.20, loss, 1e-6)
     }
 
+    @Test
+    fun `diagnoseMinus2015Cause distinguishes missing Enable Futures permission from IP block`() = runTest {
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val spotAllowedClient = BinanceSignedClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("""{"balances":[]}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build(),
+            moshi,
+        )
+        val futuresMissingHint = spotAllowedClient.diagnoseMinus2015Cause("k", "s", useTestnet = false)
+        assertNotNull(futuresMissingHint)
+        assertTrue(futuresMissingHint!!.contains("Enable Futures"))
+
+        val ipStillRejectedClient = BinanceSignedClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(400)
+                        .message("Bad Request")
+                        .body("""{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build(),
+            moshi,
+        )
+        val ipHint = ipStillRejectedClient.diagnoseMinus2015Cause("k", "s", useTestnet = false)
+        assertNotNull(ipHint)
+        assertTrue(ipHint!!.contains("30s") || ipHint.contains("-2015"))
+    }
+
+    @Test
+    fun `verifyLiveCredentials clears previous -2015 apiError once Binance returns 200`() = runTest {
+        settingsStore.saveCredentials("myKey", "mySecret")
+        mockBalanceSuccess = false
+
+        val firstAttempt = tradeManager.verifyLiveCredentials()
+        assertTrue(firstAttempt.isFailure)
+        val blockedError = tradeManager.runtimeStatus.value.apiError
+        assertNotNull(blockedError)
+        assertEquals(TradingApiErrorKind.IP_OR_PERMISSION_BLOCKED, blockedError?.kind)
+
+        mockBalanceSuccess = true
+        val retryAttempt = tradeManager.verifyLiveCredentials()
+        assertTrue(retryAttempt.isSuccess)
+        assertEquals(42.50, retryAttempt.getOrNull() ?: 0.0, 1e-6)
+        assertNull(tradeManager.runtimeStatus.value.apiError)
+        assertNull(tradeManager.runtimeStatus.value.lastErrorMessage)
+        assertEquals(42.50, tradeManager.runtimeStatus.value.liveBalanceUsdt ?: 0.0, 1e-6)
+    }
+
+    @Test
+    fun `both paper and live strictly target Binance USD-M Futures Mainnet`() = runTest {
+        settingsStore.setUseBinanceTestnet(true)
+        assertEquals(false, settingsStore.current().useBinanceTestnet)
+
+        val seenUrls = mutableListOf<String>()
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val captureClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                seenUrls.add(req.url.toString())
+                val body = when {
+                    req.url.encodedPath.contains("ticker/price") -> """[{"symbol":"BTCUSDT","price":"95000.0"}]"""
+                    else -> """[{"asset":"USDT","balance":"100.0","availableBalance":"100.0"}]"""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val futuresClient = BinanceFuturesClient(captureClient, moshi)
+        val signedClient = BinanceSignedClient(captureClient, moshi)
+
+        val prices = futuresClient.fetchAllPrices(useTestnet = true)
+        assertEquals(95000.0, prices["BTCUSDT"] ?: 0.0, 1e-6)
+        val bal = signedClient.fetchUsdtBalance("k", "s", useTestnet = true)
+        assertEquals(100.0, bal, 1e-6)
+
+        assertEquals(2, seenUrls.size)
+        assertTrue(seenUrls.all { it.startsWith("https://fapi.binance.com/fapi/") })
+        assertTrue(seenUrls.none { it.contains("testnet") || it.contains("://api.binance.com") })
+    }
+
+    @Test
+    fun `default PREV_LIQUIDITY risk mode uses previous liquidity SL and TP while FIXED_2R uses 2R levels`() = runTest {
+        assertEquals(TradeRiskMode.PREV_LIQUIDITY, settingsStore.current().tradeRiskMode)
+        val solSetup = sampleSetup(
+            symbol = "SOLUSDT",
+            side = SetupSide.SHORT,
+            entry = 142.30,
+            sl = 144.00,
+            tp = 138.90,
+            liqSl = 145.25,
+            liqTp = 136.40,
+        )
+        val liqResult = tradeManager.openManualTrade(solSetup)
+        assertTrue(liqResult.isSuccess)
+        val liqTrade = liqResult.getOrThrow()
+        assertEquals(145.25, liqTrade.slPrice, 1e-6)
+        assertEquals(136.40, liqTrade.tpPrice, 1e-6)
+        assertTrue(liqTrade.notes?.contains("Prev Liquidity") == true)
+
+        settingsStore.setTradeRiskMode(TradeRiskMode.FIXED_2R)
+        val ethSetup = sampleSetup(
+            symbol = "ETHUSDT",
+            side = SetupSide.SHORT,
+            entry = 2505.0,
+            sl = 2520.0,
+            tp = 2475.0,
+            liqSl = 2535.0,
+            liqTp = 2440.0,
+        )
+        val rrResult = tradeManager.openManualTrade(ethSetup)
+        assertTrue(rrResult.isSuccess)
+        val rrTrade = rrResult.getOrThrow()
+        assertEquals(2520.0, rrTrade.slPrice, 1e-6)
+        assertEquals(2475.0, rrTrade.tpPrice, 1e-6)
+        assertTrue(rrTrade.notes?.contains("1:2 R:R") == true)
+    }
+
     private fun sampleSetup(
         symbol: String,
         side: SetupSide,
         entry: Double,
         sl: Double,
         tp: Double,
+        liqSl: Double? = null,
+        liqTp: Double? = null,
     ): TradeSetup = TradeSetup(
         id = OsflEngine.setupId(symbol, "15m", side, 1_700_000_000_000L),
         symbol = symbol,
@@ -260,5 +419,7 @@ class TradeManagerTest {
         vol = 20_000_000.0,
         dp = 2,
         isSample = false,
+        liqSl = liqSl,
+        liqTp = liqTp,
     )
 }
