@@ -3,9 +3,11 @@ package com.example.data.repository
 import com.example.data.local.OsflDao
 import com.example.data.local.StoredCandleSeriesEntity
 import com.example.data.local.StoredSetupEntity
+import com.example.data.local.SymbolRuleEntity
 import com.example.data.network.BinanceApiException
 import com.example.data.network.BinanceFuturesClient
 import com.example.data.preferences.SettingsStore
+import com.example.data.trading.TradeManager
 import com.example.domain.engine.OsflEngine
 import com.example.domain.model.Candle
 import com.example.domain.model.FindSetupsOptions
@@ -44,10 +46,26 @@ enum class ScanErrorKind {
     NO_SETUPS,
 }
 
+enum class PipelineStage(val label: String) {
+    IDLE("Idle"),
+    UNIVERSE("Universe"),
+    WORKERS("5x Scan"),
+    SIGNALS("Signals"),
+    COMPLETE("Complete"),
+    ERROR("Blocked"),
+}
+
 data class ScanProgressState(
     val isScanning: Boolean = false,
+    val stage: PipelineStage = PipelineStage.IDLE,
     val completedJobs: Int = 0,
     val totalJobs: Int = 0,
+    val eligibleMarketsCount: Int = 0,
+    val scannedUniverseCount: Int = 0,
+    val activeWorkerFeeds: List<String> = emptyList(),
+    val liveMatchedCount: Int = 0,
+    val openedTradesCount: Int = 0,
+    val scanDurationMs: Long? = null,
     val statusText: String = "Model map is on the chart. Scan reads live USD-M futures.",
     val noteText: String = "Equities, indexes, stables, and pre-market contracts are excluded.",
     val errorKind: ScanErrorKind? = null,
@@ -63,6 +81,7 @@ class ScannerRepository @Inject constructor(
     private val osflDao: OsflDao,
     private val settingsStore: SettingsStore,
     private val notificationManager: SetupNotificationManager,
+    private val tradeManager: TradeManager,
     private val json: Json,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -97,6 +116,14 @@ class ScannerRepository @Inject constructor(
         return runCatching { json.decodeFromString<TradeSetup>(entity.setupJson) }.getOrNull()
     }
 
+    suspend fun getCachedCandles(symbol: String, tf: String): List<Candle> {
+        if (symbol == "MODEL") {
+            return OsflEngine.buildSampleSetup().second
+        }
+        val entity = osflDao.getCandleSeries("$symbol|$tf") ?: return emptyList()
+        return runCatching { json.decodeFromString<List<Candle>>(entity.candlesJson) }.getOrDefault(emptyList())
+    }
+
     fun startManualScan() {
         if (_scanState.value.isScanning) {
             abortScan()
@@ -113,6 +140,8 @@ class ScannerRepository @Inject constructor(
         _scanState.update {
             it.copy(
                 isScanning = false,
+                stage = PipelineStage.IDLE,
+                activeWorkerFeeds = emptyList(),
                 statusText = "Scan stopped.",
                 errorKind = null,
             )
@@ -123,6 +152,7 @@ class ScannerRepository @Inject constructor(
         if (!scanMutex.tryLock()) {
             return Result.success(emptyList())
         }
+        val scanStartMs = System.currentTimeMillis()
         try {
             val settings = settingsStore.current()
             val tfs = settings.selectedTfs.filter { OsflEngine.TF_MS.containsKey(it) }.ifEmpty { listOf("15m") }
@@ -131,8 +161,14 @@ class ScannerRepository @Inject constructor(
             _scanState.update {
                 it.copy(
                     isScanning = true,
+                    stage = PipelineStage.UNIVERSE,
                     completedJobs = 0,
                     totalJobs = 0,
+                    eligibleMarketsCount = 0,
+                    scannedUniverseCount = 0,
+                    activeWorkerFeeds = emptyList(),
+                    liveMatchedCount = 0,
+                    openedTradesCount = 0,
                     statusText = "Reading exchange info and 24h volume…",
                     errorKind = null,
                 )
@@ -143,6 +179,22 @@ class ScannerRepository @Inject constructor(
                 val tickersDeferred = async { binanceClient.fetch24hrTickers() }
                 val info = infoDeferred.await()
                 val tickers = tickersDeferred.await()
+
+                val rulesNow = System.currentTimeMillis()
+                val ruleEntities = info.symbols.map { dto ->
+                    val r = dto.toSymbolPrecision()
+                    SymbolRuleEntity(
+                        symbol = r.symbol,
+                        tickSize = r.tickSize,
+                        stepSize = r.stepSize,
+                        minQty = r.minQty,
+                        minNotional = r.minNotional,
+                        updatedAtMs = rulesNow,
+                    )
+                }
+                if (ruleEntities.isNotEmpty()) {
+                    osflDao.upsertSymbolRules(ruleEntities)
+                }
 
                 val volMap = HashMap<String, Double>(tickers.size)
                 for (t in tickers) {
@@ -176,6 +228,10 @@ class ScannerRepository @Inject constructor(
                     _scanState.update {
                         it.copy(
                             isScanning = false,
+                            stage = PipelineStage.ERROR,
+                            eligibleMarketsCount = 0,
+                            scannedUniverseCount = 0,
+                            activeWorkerFeeds = emptyList(),
                             noteText = note,
                             statusText = "No perpetuals cleared the volume floor.",
                             errorKind = ScanErrorKind.EMPTY_UNIVERSE,
@@ -194,7 +250,10 @@ class ScannerRepository @Inject constructor(
                 val total = jobs.size
                 _scanState.update {
                     it.copy(
+                        stage = PipelineStage.WORKERS,
                         totalJobs = total,
+                        eligibleMarketsCount = universe.size,
+                        scannedUniverseCount = capped.size,
                         noteText = note,
                     )
                 }
@@ -241,20 +300,27 @@ class ScannerRepository @Inject constructor(
                     return created.await()
                 }
 
-                val workers = List(5) {
+                val workerSlots = ConcurrentHashMap<Int, String>()
+                val workers = List(5) { workerId ->
                     launch {
                         while (true) {
                             val idx = cursor.getAndIncrement()
-                            if (idx >= jobs.size) break
+                            if (idx >= jobs.size) {
+                                workerSlots.remove(workerId)
+                                break
+                            }
                             val job = jobs[idx]
                             val sym = job.sym
                             val tf = job.tf
                             val seriesKey = "${sym.symbol}|$tf"
+                            workerSlots[workerId] = "${sym.symbol} $tf"
 
                             val doneNow = doneCounter.get()
                             _scanState.update {
                                 it.copy(
                                     completedJobs = doneNow,
+                                    activeWorkerFeeds = workerSlots.entries.sortedBy { e -> e.key }.map { e -> e.value },
+                                    liveMatchedCount = collected.size,
                                     statusText = "$doneNow/$total · ${sym.symbol} $tf · $note",
                                 )
                             }
@@ -298,11 +364,26 @@ class ScannerRepository @Inject constructor(
                             }
 
                             val finished = doneCounter.incrementAndGet()
-                            _scanState.update { it.copy(completedJobs = finished) }
+                            _scanState.update {
+                                it.copy(
+                                    completedJobs = finished,
+                                    liveMatchedCount = collected.size,
+                                )
+                            }
                         }
                     }
                 }
                 workers.forEach { it.join() }
+
+                _scanState.update {
+                    it.copy(
+                        stage = PipelineStage.SIGNALS,
+                        activeWorkerFeeds = emptyList(),
+                        completedJobs = total,
+                        liveMatchedCount = collected.size,
+                        statusText = "Sorting ${collected.size} setups & evaluating trades…",
+                    )
+                }
 
                 val sorted = OsflEngine.sortSetups(collected.toList())
                 val nowMs = System.currentTimeMillis()
@@ -326,12 +407,20 @@ class ScannerRepository @Inject constructor(
                     notificationManager.notifyNewActiveSetups(sorted, settings, nowMs)
                 }
 
+                val openedTrades = tradeManager.processDiscoveredSetups(sorted)
+
                 val activeCount = sorted.count { it.status == SetupStatus.ACTIVE }
+                val elapsed = (System.currentTimeMillis() - scanStartMs).coerceAtLeast(1L)
                 _scanState.update {
                     it.copy(
                         isScanning = false,
+                        stage = PipelineStage.COMPLETE,
                         completedJobs = total,
                         totalJobs = total,
+                        activeWorkerFeeds = emptyList(),
+                        liveMatchedCount = sorted.size,
+                        openedTradesCount = openedTrades,
+                        scanDurationMs = elapsed,
                         noteText = note,
                         lastScanEpochMs = nowMs,
                         statusText = if (activeCount > 0) {
@@ -349,6 +438,8 @@ class ScannerRepository @Inject constructor(
             _scanState.update {
                 it.copy(
                     isScanning = false,
+                    stage = PipelineStage.IDLE,
+                    activeWorkerFeeds = emptyList(),
                     statusText = "Scan stopped.",
                 )
             }
@@ -357,6 +448,8 @@ class ScannerRepository @Inject constructor(
             _scanState.update {
                 it.copy(
                     isScanning = false,
+                    stage = PipelineStage.ERROR,
+                    activeWorkerFeeds = emptyList(),
                     statusText = "Binance blocked this region.",
                     errorKind = ScanErrorKind.RESTRICTED_REGION,
                 )
@@ -366,6 +459,8 @@ class ScannerRepository @Inject constructor(
             _scanState.update {
                 it.copy(
                     isScanning = false,
+                    stage = PipelineStage.ERROR,
+                    activeWorkerFeeds = emptyList(),
                     statusText = "Network error talking to Binance.",
                     errorKind = ScanErrorKind.NETWORK,
                 )
@@ -375,6 +470,8 @@ class ScannerRepository @Inject constructor(
             _scanState.update {
                 it.copy(
                     isScanning = false,
+                    stage = PipelineStage.ERROR,
+                    activeWorkerFeeds = emptyList(),
                     statusText = "Scan failed.",
                     errorKind = ScanErrorKind.HTTP,
                 )

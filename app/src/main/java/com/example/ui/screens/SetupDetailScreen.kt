@@ -21,6 +21,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -39,11 +41,18 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.TradeEntity
+import com.example.data.preferences.TradeMode
+import com.example.data.preferences.UserSettings
+import com.example.data.trading.TradeManager
 import com.example.domain.engine.OsflEngine
 import com.example.domain.model.SetupSide
 import com.example.domain.model.TradeSetup
+import java.util.Locale
 import com.example.ui.components.CandlestickChart
+import com.example.ui.components.LiveFeedStatusPill
 import com.example.ui.components.OsflSegChip
+import com.example.ui.components.TradeChartOverlay
 import com.example.ui.theme.OsflTheme
 import com.example.ui.viewmodel.ChartFitMode
 import com.example.ui.viewmodel.ChartOverlays
@@ -110,6 +119,16 @@ fun SetupDetailScreen(
                         Text("Setup Detail")
                     }
                 },
+                actions = {
+                    if (setup != null && !setup.isSample) {
+                        LiveFeedStatusPill(
+                            feedSource = state.feedSource,
+                            modifier = Modifier
+                                .padding(end = 10.dp)
+                                .testTag("detail_live_feed_pill"),
+                        )
+                    }
+                },
             )
         },
     ) { innerPadding ->
@@ -123,6 +142,18 @@ fun SetupDetailScreen(
                 CircularProgressIndicator(color = OsflTheme.colors.fg)
             }
             return@Scaffold
+        }
+
+        val liveSpot = state.candles.lastOrNull()?.c ?: state.activeTrade?.lastPrice ?: setup.entry
+        val tradeOverlay = state.activeTrade?.let { trade ->
+            TradeChartOverlay(
+                entryPrice = trade.entryPrice,
+                slPrice = trade.slPrice,
+                tpPrice = trade.tpPrice,
+                livePrice = liveSpot,
+                isShort = true,
+                isOpen = trade.isOpen,
+            )
         }
 
         BoxWithConstraints(
@@ -141,7 +172,15 @@ fun SetupDetailScreen(
                             .border(1.dp, OsflTheme.colors.line)
                             .verticalScroll(rememberScrollState()),
                     ) {
-                        SetupChecklistRail(setup = setup)
+                        SetupChecklistRail(
+                            setup = setup,
+                            settings = state.settings,
+                            activeTrade = state.activeTrade,
+                            liveSpotPrice = liveSpot,
+                            tradeFeedback = state.tradeFeedback,
+                            isSubmittingTrade = state.isSubmittingTrade,
+                            onExecuteTrade = viewModel::executeTradeForCurrentSetup,
+                        )
                     }
                     Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                         OverlayToolbar(
@@ -155,6 +194,7 @@ fun SetupDetailScreen(
                             candles = state.candles,
                             overlays = state.overlays,
                             fitMode = state.fitMode,
+                            tradeOverlay = tradeOverlay,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f),
@@ -183,6 +223,7 @@ fun SetupDetailScreen(
                             candles = state.candles,
                             overlays = state.overlays,
                             fitMode = state.fitMode,
+                            tradeOverlay = tradeOverlay,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -192,7 +233,15 @@ fun SetupDetailScreen(
                             .fillMaxWidth()
                             .background(OsflTheme.colors.surface),
                     ) {
-                        SetupChecklistRail(setup = setup)
+                        SetupChecklistRail(
+                            setup = setup,
+                            settings = state.settings,
+                            activeTrade = state.activeTrade,
+                            liveSpotPrice = liveSpot,
+                            tradeFeedback = state.tradeFeedback,
+                            isSubmittingTrade = state.isSubmittingTrade,
+                            onExecuteTrade = viewModel::executeTradeForCurrentSetup,
+                        )
                     }
                 }
             }
@@ -229,7 +278,15 @@ private fun OverlayToolbar(
 }
 
 @Composable
-private fun SetupChecklistRail(setup: TradeSetup) {
+private fun SetupChecklistRail(
+    setup: TradeSetup,
+    settings: UserSettings,
+    activeTrade: TradeEntity?,
+    liveSpotPrice: Double,
+    tradeFeedback: String?,
+    isSubmittingTrade: Boolean,
+    onExecuteTrade: () -> Unit,
+) {
     val dp = setup.dp
     val px: (Double) -> String = { OsflEngine.fmtPx(it, dp) }
     val whenText = OsflEngine.fmtNY(setup.sweepTime).text
@@ -349,6 +406,91 @@ private fun SetupChecklistRail(setup: TradeSetup) {
         ) {
             LevelBox("2R", px(setup.tp), Modifier.weight(1f))
             LevelBox("GRADE", "${setup.grade.wire} ${setup.side.wire}", Modifier.weight(1f))
+        }
+
+        if (activeTrade != null) {
+            val livePnl = if (activeTrade.isOpen) {
+                TradeManager.computeShortPnlUsdt(activeTrade.entryPrice, liveSpotPrice, activeTrade.quantity)
+            } else {
+                activeTrade.realizedPnlUsdt
+            }
+            val pnlCol = when {
+                livePnl > 0.0 -> OsflTheme.colors.longAccent
+                livePnl < 0.0 -> OsflTheme.colors.shortAccent
+                else -> OsflTheme.colors.fg
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(OsflTheme.colors.bg)
+                    .border(1.dp, OsflTheme.colors.line)
+                    .padding(10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text(
+                        text = "${activeTrade.mode.uppercase()} ${activeTrade.status}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = OsflTheme.colors.faint,
+                    )
+                    Text(
+                        text = "Fill ${px(activeTrade.entryPrice)} · Spot ${px(liveSpotPrice)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OsflTheme.colors.fg,
+                    )
+                }
+                Text(
+                    text = TradeManager.formatSignedUsdt(livePnl),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = pnlCol,
+                )
+            }
+        }
+
+        if (!setup.isSample) {
+            val sellBlocked = settings.sellOnlyTrades && setup.side != SetupSide.SHORT
+            val modeOff = settings.tradeMode == TradeMode.OFF
+            val canTrade = !modeOff && !sellBlocked && !isSubmittingTrade
+            val actionLabel = when {
+                modeOff -> "Trading Off (Enable Paper/Live)"
+                sellBlocked -> "Sell-Only Rule (Long Disabled)"
+                isSubmittingTrade -> "Submitting ${settings.tradeMode.label}..."
+                else -> "${settings.tradeMode.label} ${setup.side.display} ($${String.format(Locale.US, "%.2f", settings.marginPerTradeUsdt)} · ${settings.tradeLeverage}x)"
+            }
+            Button(
+                onClick = onExecuteTrade,
+                enabled = canTrade,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("detail_execute_trade_btn"),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (setup.side == SetupSide.SHORT) OsflTheme.colors.shortAccent else OsflTheme.colors.longAccent,
+                    contentColor = if (setup.side == SetupSide.SHORT) OsflTheme.colors.onShort else OsflTheme.colors.onLong,
+                    disabledContainerColor = OsflTheme.colors.surfaceElevated,
+                    disabledContentColor = OsflTheme.colors.muted,
+                ),
+            ) {
+                Text(text = actionLabel, fontWeight = FontWeight.SemiBold)
+            }
+            if (!tradeFeedback.isNullOrBlank()) {
+                val ok = tradeFeedback.startsWith("Opened")
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (ok) OsflTheme.colors.longDim else OsflTheme.colors.shortDim)
+                        .border(1.dp, if (ok) OsflTheme.colors.longAccent else OsflTheme.colors.shortAccent)
+                        .padding(10.dp),
+                ) {
+                    Text(
+                        text = tradeFeedback,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OsflTheme.colors.fg,
+                        modifier = Modifier.testTag("detail_trade_feedback"),
+                    )
+                }
+            }
         }
 
         Text(

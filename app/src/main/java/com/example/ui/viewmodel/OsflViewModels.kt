@@ -4,11 +4,18 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.background.BackgroundScanCoordinator
+import com.example.data.local.TradeEntity
 import com.example.data.preferences.NotifyGradeFilter
 import com.example.data.preferences.SettingsStore
+import com.example.data.preferences.TradeMode
 import com.example.data.preferences.UserSettings
+import com.example.data.repository.LiveCandleFeed
+import com.example.data.repository.LiveCandleRepository
+import com.example.data.repository.LiveFeedSource
 import com.example.data.repository.ScanProgressState
 import com.example.data.repository.ScannerRepository
+import com.example.data.trading.TradeManager
+import com.example.data.trading.TradingRuntimeStatus
 import com.example.domain.engine.OsflEngine
 import com.example.domain.model.Candle
 import com.example.domain.model.MacroStatus
@@ -208,9 +215,14 @@ data class ChartOverlays(
 data class SetupDetailUiState(
     val setup: TradeSetup? = null,
     val candles: List<Candle> = emptyList(),
+    val feedSource: LiveFeedSource = LiveFeedSource.CONNECTING,
+    val activeTrade: TradeEntity? = null,
     val overlays: ChartOverlays = ChartOverlays(),
     val fitMode: ChartFitMode = ChartFitMode.MODEL,
     val isLoading: Boolean = true,
+    val settings: UserSettings = UserSettings(),
+    val tradeFeedback: String? = null,
+    val isSubmittingTrade: Boolean = false,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -218,6 +230,9 @@ data class SetupDetailUiState(
 class SetupDetailViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val scannerRepository: ScannerRepository,
+    private val liveCandleRepository: LiveCandleRepository,
+    private val settingsStore: SettingsStore,
+    private val tradeManager: TradeManager,
 ) : ViewModel() {
 
     private val setupId: String = savedStateHandle["setupId"] ?: "sample"
@@ -225,41 +240,81 @@ class SetupDetailViewModel @Inject constructor(
     private val overlaysFlow = MutableStateFlow(ChartOverlays())
     private val fitModeFlow = MutableStateFlow(ChartFitMode.MODEL)
     private val loadedFlow = MutableStateFlow(false)
+    private val feedbackFlow = MutableStateFlow<String?>(null)
+    private val submittingFlow = MutableStateFlow(false)
 
-    private val candlesFlow: Flow<List<Candle>> = setupFlow.flatMapLatest { setup ->
+    private val liveFeedFlow: Flow<LiveCandleFeed> = combine(
+        setupFlow,
+        settingsStore.settingsFlow,
+    ) { setup, settings ->
+        setup to settings
+    }.flatMapLatest { (setup, settings) ->
         if (setup == null) {
-            flowOf(emptyList())
+            flowOf(LiveCandleFeed())
+        } else if (setup.isSample) {
+            flowOf(
+                LiveCandleFeed(
+                    candles = OsflEngine.buildSampleSetup().second,
+                    feedSource = LiveFeedSource.OFFLINE,
+                ),
+            )
         } else {
-            scannerRepository.observeCandles(setup.symbol, setup.tf).flatMapLatest { list ->
-                if (!list.isNullOrEmpty()) {
-                    flowOf(list)
-                } else if (setup.isSample) {
-                    flowOf(OsflEngine.buildSampleSetup().second)
-                } else {
-                    flowOf(emptyList())
-                }
-            }
+            val cached = scannerRepository.getCachedCandles(setup.symbol, setup.tf)
+            val useTestnet = settings.tradeMode == TradeMode.LIVE && settings.useBinanceTestnet
+            liveCandleRepository.streamCandles(
+                symbol = setup.symbol,
+                tf = setup.tf,
+                useTestnet = useTestnet,
+                initialCandles = cached,
+                limit = 500,
+            )
         }
     }
 
-    val uiState: StateFlow<SetupDetailUiState> = combine(
+    private val matchingTradeFlow: Flow<TradeEntity?> = combine(
         setupFlow,
-        candlesFlow,
-        overlaysFlow,
-        fitModeFlow,
-        loadedFlow,
-    ) { setup, candles, overlays, fitMode, loaded ->
+        tradeManager.allTradesFlow,
+        settingsStore.settingsFlow,
+    ) { setup, trades, settings ->
+        if (setup == null) return@combine null
+        val preferredMode = if (settings.tradeMode == TradeMode.LIVE) TradeMode.LIVE.wire else TradeMode.PAPER.wire
+        trades.firstOrNull { it.setupId == setup.id && it.mode == preferredMode }
+            ?: trades.firstOrNull { it.setupId == setup.id }
+    }
+
+    val uiState: StateFlow<SetupDetailUiState> = combine(
+        combine(setupFlow, liveFeedFlow, overlaysFlow, fitModeFlow, loadedFlow) { s, feed, o, f, l ->
+            DetailCore(s, feed, o, f, l)
+        },
+        settingsStore.settingsFlow,
+        matchingTradeFlow,
+        feedbackFlow,
+        submittingFlow,
+    ) { core, settings, activeTrade, feedback, submitting ->
         SetupDetailUiState(
-            setup = setup,
-            candles = candles,
-            overlays = overlays,
-            fitMode = fitMode,
-            isLoading = !loaded,
+            setup = core.setup,
+            candles = core.feed.candles,
+            feedSource = core.feed.feedSource,
+            activeTrade = activeTrade,
+            overlays = core.overlays,
+            fitMode = core.fitMode,
+            isLoading = !core.loaded,
+            settings = settings,
+            tradeFeedback = feedback,
+            isSubmittingTrade = submitting,
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = SetupDetailUiState(),
+    )
+
+    private data class DetailCore(
+        val setup: TradeSetup?,
+        val feed: LiveCandleFeed,
+        val overlays: ChartOverlays,
+        val fitMode: ChartFitMode,
+        val loaded: Boolean,
     )
 
     init {
@@ -287,6 +342,155 @@ class SetupDetailViewModel @Inject constructor(
     fun setFitMode(mode: ChartFitMode) {
         fitModeFlow.value = mode
     }
+
+    fun executeTradeForCurrentSetup() {
+        val setup = setupFlow.value ?: return
+        if (submittingFlow.value) return
+        viewModelScope.launch {
+            submittingFlow.value = true
+            feedbackFlow.value = null
+            val res = tradeManager.openManualTrade(setup)
+            feedbackFlow.value = res.fold(
+                onSuccess = { trade ->
+                    "Opened ${trade.mode.uppercase()} SHORT ${trade.symbol} @ ${OsflEngine.fmtPx(trade.entryPrice, trade.dp)}"
+                },
+                onFailure = { err ->
+                    err.message ?: "Trade failed"
+                },
+            )
+            submittingFlow.value = false
+        }
+    }
+}
+
+data class TradesUiState(
+    val settings: UserSettings = UserSettings(),
+    val runtimeStatus: TradingRuntimeStatus = TradingRuntimeStatus(),
+    val openTrades: List<TradeEntity> = emptyList(),
+    val closedTrades: List<TradeEntity> = emptyList(),
+    val totalUnrealizedPnlUsdt: Double = 0.0,
+    val totalRealizedPnlUsdt: Double = 0.0,
+    val winCount: Int = 0,
+    val lossCount: Int = 0,
+    val expandedTradeId: String? = null,
+    val expandedChartFeed: LiveCandleFeed = LiveCandleFeed(),
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@HiltViewModel
+class TradesViewModel @Inject constructor(
+    private val settingsStore: SettingsStore,
+    private val tradeManager: TradeManager,
+    private val liveCandleRepository: LiveCandleRepository,
+) : ViewModel() {
+
+    private val expandedTradeIdFlow = MutableStateFlow<String?>(null)
+
+    private val expandedChartFeedFlow: Flow<LiveCandleFeed> = combine(
+        expandedTradeIdFlow,
+        tradeManager.allTradesFlow,
+        settingsStore.settingsFlow,
+    ) { expandedId, allTrades, settings ->
+        Triple(expandedId, allTrades.firstOrNull { it.id == expandedId }, settings)
+    }.flatMapLatest { (expandedId, trade, settings) ->
+        if (expandedId == null || trade == null) {
+            flowOf(LiveCandleFeed())
+        } else {
+            val useTestnet = trade.mode == TradeMode.LIVE.wire && settings.useBinanceTestnet
+            liveCandleRepository.streamCandles(
+                symbol = trade.symbol,
+                tf = trade.tf,
+                useTestnet = useTestnet,
+                limit = 140,
+            )
+        }
+    }
+
+    val uiState: StateFlow<TradesUiState> = combine(
+        settingsStore.settingsFlow,
+        tradeManager.allTradesFlow,
+        tradeManager.runtimeStatus,
+        expandedTradeIdFlow,
+        expandedChartFeedFlow,
+    ) { settings, allTrades, runtime, expandedId, chartFeed ->
+        val modeWire = when (settings.tradeMode) {
+            TradeMode.LIVE -> TradeMode.LIVE.wire
+            else -> TradeMode.PAPER.wire
+        }
+        val modeTrades = allTrades.filter { it.mode == modeWire }
+        val open = modeTrades.filter { it.isOpen }
+        val closed = modeTrades.filter { !it.isOpen }
+        TradesUiState(
+            settings = settings,
+            runtimeStatus = runtime,
+            openTrades = open,
+            closedTrades = closed,
+            totalUnrealizedPnlUsdt = open.sumOf { it.unrealizedPnlUsdt },
+            totalRealizedPnlUsdt = closed.sumOf { it.realizedPnlUsdt },
+            winCount = closed.count { it.realizedPnlUsdt > 0.0 },
+            lossCount = closed.count { it.realizedPnlUsdt < 0.0 },
+            expandedTradeId = expandedId,
+            expandedChartFeed = chartFeed,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = TradesUiState(),
+    )
+
+    fun toggleExpandChart(tradeId: String) {
+        expandedTradeIdFlow.update { current -> if (current == tradeId) null else tradeId }
+    }
+
+    fun setTradeMode(mode: TradeMode) {
+        viewModelScope.launch {
+            settingsStore.setTradeMode(mode)
+            tradeManager.refreshOpenTradesWithLivePrices()
+        }
+    }
+
+    fun refreshLivePrices() {
+        viewModelScope.launch {
+            tradeManager.refreshOpenTradesWithLivePrices()
+        }
+    }
+
+    fun closeTrade(tradeId: String) {
+        viewModelScope.launch {
+            tradeManager.closeTradeManually(tradeId)
+        }
+    }
+
+    fun resetPaperWallet() {
+        viewModelScope.launch {
+            tradeManager.resetPaperWallet()
+        }
+    }
+
+    fun saveAndVerifyApiKeys(apiKey: String, apiSecret: String, useTestnet: Boolean) {
+        viewModelScope.launch {
+            settingsStore.setUseBinanceTestnet(useTestnet)
+            settingsStore.saveCredentials(apiKey, apiSecret)
+            tradeManager.verifyLiveCredentials()
+        }
+    }
+
+    fun refreshPublicIp() {
+        viewModelScope.launch {
+            tradeManager.refreshPublicIpNow()
+        }
+    }
+
+    fun retryLiveConnection() {
+        viewModelScope.launch {
+            tradeManager.verifyLiveCredentials()
+            tradeManager.refreshOpenTradesWithLivePrices()
+        }
+    }
+
+    fun dismissApiError() {
+        tradeManager.clearApiError()
+    }
 }
 
 @HiltViewModel
@@ -294,6 +498,7 @@ class SettingsViewModel @Inject constructor(
     private val settingsStore: SettingsStore,
     private val backgroundCoordinator: BackgroundScanCoordinator,
     private val notificationManager: SetupNotificationManager,
+    private val tradeManager: TradeManager,
 ) : ViewModel() {
 
     val settingsState: StateFlow<UserSettings> = settingsStore.settingsFlow
@@ -302,6 +507,18 @@ class SettingsViewModel @Inject constructor(
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = UserSettings(),
         )
+
+    val tradingRuntimeStatus: StateFlow<TradingRuntimeStatus> = tradeManager.runtimeStatus
+
+    private val _loadedCredentials = MutableStateFlow(Pair("", ""))
+    val loadedCredentials: StateFlow<Pair<String, String>> = _loadedCredentials
+
+    init {
+        viewModelScope.launch {
+            val creds = settingsStore.getCredentials()
+            _loadedCredentials.value = creds.apiKey to creds.apiSecret
+        }
+    }
 
     fun setBackgroundScanEnabled(enabled: Boolean) {
         viewModelScope.launch {
@@ -355,6 +572,61 @@ class SettingsViewModel @Inject constructor(
 
     fun reopenOnboarding() {
         viewModelScope.launch { settingsStore.setOnboardingCompleted(false) }
+    }
+
+    fun setTradeMode(mode: TradeMode) {
+        viewModelScope.launch { settingsStore.setTradeMode(mode) }
+    }
+
+    fun setMarginPerTradeUsdt(margin: Double) {
+        viewModelScope.launch { settingsStore.setMarginPerTradeUsdt(margin) }
+    }
+
+    fun setTradeLeverage(leverage: Int) {
+        viewModelScope.launch { settingsStore.setTradeLeverage(leverage) }
+    }
+
+    fun setMaxConcurrentTrades(max: Int) {
+        viewModelScope.launch { settingsStore.setMaxConcurrentTrades(max) }
+    }
+
+    fun setSellOnlyTrades(sellOnly: Boolean) {
+        viewModelScope.launch { settingsStore.setSellOnlyTrades(sellOnly) }
+    }
+
+    fun setUseBinanceTestnet(testnet: Boolean) {
+        viewModelScope.launch { settingsStore.setUseBinanceTestnet(testnet) }
+    }
+
+    fun saveAndVerifyApiKeys(apiKey: String, apiSecret: String) {
+        viewModelScope.launch {
+            settingsStore.saveCredentials(apiKey, apiSecret)
+            _loadedCredentials.value = apiKey.trim() to apiSecret.trim()
+            tradeManager.verifyLiveCredentials()
+        }
+    }
+
+    fun clearApiKeys() {
+        viewModelScope.launch {
+            settingsStore.clearCredentials()
+            _loadedCredentials.value = "" to ""
+        }
+    }
+
+    fun resetPaperWallet() {
+        viewModelScope.launch { tradeManager.resetPaperWallet() }
+    }
+
+    fun refreshPublicIp() {
+        viewModelScope.launch { tradeManager.refreshPublicIpNow() }
+    }
+
+    fun retryVerifyKeys() {
+        viewModelScope.launch { tradeManager.verifyLiveCredentials() }
+    }
+
+    fun dismissApiError() {
+        tradeManager.clearApiError()
     }
 
     fun canScheduleExactAlarms(): Boolean = backgroundCoordinator.canScheduleExactAlarms()

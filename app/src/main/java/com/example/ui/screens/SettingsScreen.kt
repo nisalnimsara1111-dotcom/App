@@ -67,6 +67,8 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+    val tradingStatus by viewModel.tradingRuntimeStatus.collectAsStateWithLifecycle()
+    val loadedCreds by viewModel.loadedCredentials.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var editingQuietStart by remember { mutableStateOf(false) }
@@ -148,6 +150,27 @@ fun SettingsScreen(
                         }
                     }
                 }
+            }
+
+            item {
+                TradingSettingsSection(
+                    settings = settings,
+                    runtimeStatus = tradingStatus,
+                    initialApiKey = loadedCreds.first,
+                    initialApiSecret = loadedCreds.second,
+                    onSetTradeMode = viewModel::setTradeMode,
+                    onSetMarginPerTrade = viewModel::setMarginPerTradeUsdt,
+                    onSetLeverage = viewModel::setTradeLeverage,
+                    onSetMaxConcurrent = viewModel::setMaxConcurrentTrades,
+                    onSetSellOnly = viewModel::setSellOnlyTrades,
+                    onSetTestnet = viewModel::setUseBinanceTestnet,
+                    onSaveAndVerifyKeys = viewModel::saveAndVerifyApiKeys,
+                    onClearKeys = viewModel::clearApiKeys,
+                    onResetPaperWallet = viewModel::resetPaperWallet,
+                    onRefreshPublicIp = viewModel::refreshPublicIp,
+                    onRetryVerifyKeys = viewModel::retryVerifyKeys,
+                    onDismissApiError = viewModel::dismissApiError,
+                )
             }
 
             item {

@@ -1,6 +1,6 @@
 {
-  "summary": "Implementation plan for OSFL Scanner Android app, covering the exact port of the osfl.html ICT macro setup engine, Binance USD-M futures data pipeline, Doze-aware background foreground service and WorkManager/AlarmManager scheduling, Room deduplication and DataStore settings, and Jetpack Compose UI with custom Canvas candlestick charting.",
-  "updatedAt": "2026-12-06T08:21:05.059354799Z",
+  "summary": "Implementation plan for real-time Binance WebSocket + REST fallback candlestick charts across Paper/Live Trades and Setup Detail, plus an actionable API-key IP-blocked diagnostic banner displaying the device's current public IP and remediation steps.",
+  "updatedAt": "2026-12-06T17:51:12.243852274Z",
   "requestFeedback": true,
   "userFacing": true
 }

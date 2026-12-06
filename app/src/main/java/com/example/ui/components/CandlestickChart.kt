@@ -19,6 +19,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,13 +68,27 @@ private data class CrosshairState(
     val price: Double,
 )
 
+data class TradeChartOverlay(
+    val entryPrice: Double,
+    val slPrice: Double,
+    val tpPrice: Double,
+    val livePrice: Double,
+    val isShort: Boolean = true,
+    val isOpen: Boolean = true,
+)
+
 @Composable
 fun CandlestickChart(
-    setup: TradeSetup,
+    setup: TradeSetup? = null,
     candles: List<Candle>,
-    overlays: ChartOverlays,
-    fitMode: ChartFitMode,
+    overlays: ChartOverlays = ChartOverlays(),
+    fitMode: ChartFitMode = ChartFitMode.MODEL,
     modifier: Modifier = Modifier,
+    tf: String = setup?.tf ?: "15m",
+    dp: Int = setup?.dp ?: 2,
+    tradeOverlay: TradeChartOverlay? = null,
+    chartKey: String = setup?.id ?: "${tf}_${tradeOverlay?.entryPrice ?: 0.0}",
+    defaultVisibleCount: Int = 78,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -84,26 +99,45 @@ fun CandlestickChart(
         ResourcesCompat.getFont(context, R.font.ibm_plex_serif) ?: Typeface.SERIF
     }
 
-    var viewCount by remember(setup.id, candles.size) {
-        mutableFloatStateOf(min(78, candles.size).coerceAtLeast(20).toFloat())
+    val latestCandles by rememberUpdatedState(candles)
+    val latestSetup by rememberUpdatedState(setup)
+
+    var initializedCamera by remember(chartKey) { mutableStateOf(false) }
+    var previousCandleCount by remember(chartKey) { mutableIntStateOf(0) }
+    var viewCount by remember(chartKey) {
+        mutableFloatStateOf(min(defaultVisibleCount, max(candles.size, 20)).toFloat())
     }
-    var viewStart by remember(setup.id, candles.size) {
-        val count = min(78, candles.size).coerceAtLeast(20)
-        val initialStart = max(0f, setup.sweepIndex - count * 0.62f)
-        val maxStart = max(0f, (candles.size - count).toFloat())
-        mutableFloatStateOf(initialStart.coerceIn(0f, maxStart))
-    }
-    var crosshair by remember(setup.id) { mutableStateOf<CrosshairState?>(null) }
+    var viewStart by remember(chartKey) { mutableFloatStateOf(0f) }
+
+    var crosshair by remember(chartKey) { mutableStateOf<CrosshairState?>(null) }
     var lastTapTimeMs by remember { mutableStateOf(0L) }
     var canvasWidthPx by remember { mutableFloatStateOf(1f) }
     var canvasHeightPx by remember { mutableFloatStateOf(1f) }
     var lastChartBounds by remember { mutableStateOf(Pair(0.0, 1.0)) }
 
-    LaunchedEffect(setup.id, candles.size) {
-        val count = min(78, candles.size).coerceAtLeast(20).toFloat()
-        viewCount = count
-        val maxStart = max(0f, candles.size - count)
-        viewStart = max(0f, setup.sweepIndex - count * 0.62f).coerceIn(0f, maxStart)
+    LaunchedEffect(chartKey, candles.size) {
+        if (candles.isEmpty()) return@LaunchedEffect
+        val minCount = min(20, candles.size).coerceAtLeast(1)
+        if (!initializedCamera) {
+            val count = min(defaultVisibleCount, candles.size).coerceAtLeast(minCount).toFloat()
+            val maxStart = max(0f, candles.size - count)
+            val initialStart = if (setup != null) {
+                (setup.sweepIndex - count * 0.62f).coerceIn(0f, maxStart)
+            } else {
+                maxStart
+            }
+            viewCount = count
+            viewStart = initialStart
+            initializedCamera = true
+            previousCandleCount = candles.size
+        } else if (candles.size > previousCandleCount) {
+            val diff = candles.size - previousCandleCount
+            val atRightEdge = (viewStart + viewCount) >= (previousCandleCount - 1.5f)
+            if (atRightEdge) {
+                viewStart = (viewStart + diff).coerceIn(0f, max(0f, candles.size - viewCount))
+            }
+            previousCandleCount = candles.size
+        }
     }
 
     if (candles.isEmpty()) {
@@ -114,7 +148,7 @@ fun CandlestickChart(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = "Candle tape unavailable offline. Re-scan to load series.",
+                text = "Loading live candles…",
                 color = OsflMuted,
             )
         }
@@ -139,22 +173,33 @@ fun CandlestickChart(
             .fillMaxSize()
             .background(OsflTheme.colors.bg)
             .testTag("setup_candlestick_canvas")
-            .pointerInput(setup.id, candles.size, overlays.volume) {
+            .pointerInput(chartKey, overlays.volume) {
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
+                    awaitFirstDown(requireUnconsumed = false)
                     val nowTap = System.currentTimeMillis()
-                    if (nowTap - lastTapTimeMs < 280L) {
-                        val resetCount = min(78, candles.size).coerceAtLeast(20).toFloat()
+                    val currentList = latestCandles
+                    val curSize = currentList.size
+                    if (nowTap - lastTapTimeMs < 280L && curSize > 0) {
+                        val minCount = min(20, curSize).coerceAtLeast(1)
+                        val resetCount = min(defaultVisibleCount, curSize).coerceAtLeast(minCount).toFloat()
                         viewCount = resetCount
-                        val maxStart = max(0f, candles.size - resetCount)
-                        viewStart = max(0f, setup.sweepIndex - resetCount * 0.62f).coerceIn(0f, maxStart)
+                        val maxStart = max(0f, curSize - resetCount)
+                        val s = latestSetup
+                        viewStart = if (s != null) {
+                            (s.sweepIndex - resetCount * 0.62f).coerceIn(0f, maxStart)
+                        } else {
+                            maxStart
+                        }
                         crosshair = null
                     }
                     lastTapTimeMs = nowTap
 
-                    var totalMove = 0f
                     do {
                         val event = awaitPointerEvent()
+                        val listNow = latestCandles
+                        if (listNow.isEmpty()) continue
+                        val totalNow = listNow.size.toFloat()
+                        val minZoomBars = min(20, listNow.size).coerceAtLeast(1).toFloat()
                         val pressedCount = event.changes.count { it.pressed }
                         val plotW = max(20f, canvasWidthPx - padLeftPx - padRightPx)
                         val padBottom = if (overlays.volume) padBottomVolPx else padBottomNoVolPx
@@ -165,28 +210,27 @@ fun CandlestickChart(
                             val pan = event.calculatePan()
                             if (zoom != 1f || pan.x != 0f) {
                                 val oldCount = viewCount
-                                val newCount = (oldCount / zoom).coerceIn(20f, candles.size.toFloat())
+                                val newCount = (oldCount / zoom).coerceIn(minZoomBars, totalNow)
                                 val centroidX = event.changes.filter { it.pressed }.map { it.position.x }.average().toFloat()
                                 val frac = ((centroidX - padLeftPx) / plotW).coerceIn(0f, 1f)
                                 val anchorIdx = viewStart + frac * oldCount
                                 val newStart = anchorIdx - frac * newCount - (pan.x / (plotW / newCount))
                                 viewCount = newCount
-                                viewStart = newStart.coerceIn(0f, max(0f, candles.size - newCount))
+                                viewStart = newStart.coerceIn(0f, max(0f, totalNow - newCount))
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             }
                         } else if (pressedCount == 1) {
                             val change = event.changes.firstOrNull { it.pressed }
                             if (change != null) {
                                 val dx = change.position.x - change.previousPosition.x
-                                totalMove += abs(dx)
                                 if (abs(dx) > 0.5f) {
                                     val shiftBars = -dx / (plotW / viewCount)
-                                    val maxStart = max(0f, candles.size - viewCount)
+                                    val maxStart = max(0f, totalNow - viewCount)
                                     viewStart = (viewStart + shiftBars).coerceIn(0f, maxStart)
                                     change.consume()
                                 }
                                 val frac = ((change.position.x - padLeftPx) / plotW).coerceIn(0f, 0.9999f)
-                                val idx = floor(viewStart + frac * viewCount).toInt().coerceIn(0, candles.lastIndex)
+                                val idx = floor(viewStart + frac * viewCount).toInt().coerceIn(0, listNow.lastIndex)
                                 val (loP, hiP) = lastChartBounds
                                 val price = hiP - ((change.position.y - padTopPx) / plotH) * (hiP - loP)
                                 crosshair = CrosshairState(idx, price)
@@ -205,7 +249,8 @@ fun CandlestickChart(
         val plotH = max(20f, size.height - padTopPx - padBottom)
         val volY = size.height - volBottomOffsetPx - volHeightPx
 
-        val count = viewCount.coerceIn(20f, candles.size.toFloat())
+        val minBars = min(20, candles.size).coerceAtLeast(1).toFloat()
+        val count = viewCount.coerceIn(minBars, candles.size.toFloat())
         val start = viewStart.coerceIn(0f, max(0f, candles.size - count))
         val a = max(0, floor(start).toInt())
         val b = min(candles.size, ceil(start + count).toInt())
@@ -219,20 +264,28 @@ fun CandlestickChart(
             maxV = max(maxV, candles[i].v)
         }
         if (fitMode == ChartFitMode.MODEL) {
-            val extras = listOfNotNull(
-                setup.keyLevel,
-                setup.eq,
-                setup.rangeLow,
-                setup.rangeHigh,
-                setup.sl,
-                setup.tp,
-                setup.ifvg?.tp,
-                setup.ifvg?.sl,
-                setup.breaker?.tp,
-                setup.breaker?.sl,
-            )
+            val extras = mutableListOf<Double>()
+            setup?.let { s ->
+                extras.addAll(
+                    listOfNotNull(
+                        s.keyLevel,
+                        s.eq,
+                        s.rangeLow,
+                        s.rangeHigh,
+                        s.sl,
+                        s.tp,
+                        s.ifvg?.tp,
+                        s.ifvg?.sl,
+                        s.breaker?.tp,
+                        s.breaker?.sl,
+                    ),
+                )
+            }
+            tradeOverlay?.let { t ->
+                extras.addAll(listOf(t.entryPrice, t.slPrice, t.tpPrice, t.livePrice))
+            }
             for (p in extras) {
-                if (p.isFinite()) {
+                if (p.isFinite() && p > 0.0) {
                     lo = min(lo, p)
                     hi = max(hi, p)
                 }
@@ -273,7 +326,7 @@ fun CandlestickChart(
 
         clipRect(left = plotX, top = plotY, right = plotX + plotW, bottom = plotY + plotH) {
             // PD zones & EQ line
-            if (overlays.pd) {
+            if (setup != null && overlays.pd && setup.rangeFrom in candles.indices) {
                 val x0 = xOf(setup.rangeFrom) - cw
                 val x1 = xOf(min(candles.lastIndex, setup.sweepIndex + 8)) + cw
                 val yEq = yOf(setup.eq)
@@ -312,12 +365,12 @@ fun CandlestickChart(
             }
 
             // Macro column shading
-            val dur = OsflEngine.TF_MS[setup.tf] ?: 900_000L
+            val dur = OsflEngine.TF_MS[tf] ?: 900_000L
             val slotW = plotW / count
             for (i in a until b) {
                 val macros = OsflEngine.candleMacroList(candles[i].t, dur)
                 if (macros.isEmpty()) continue
-                val strong = i == setup.sweepIndex
+                val strong = setup != null && i == setup.sweepIndex
                 val colColor = if (strong) OsflShort.copy(alpha = 0.14f) else OsflFg.copy(alpha = 0.04f)
                 drawRect(
                     color = colColor,
@@ -327,7 +380,7 @@ fun CandlestickChart(
             }
 
             // IFVG box
-            if (overlays.ifvg && setup.ifvg != null) {
+            if (setup != null && overlays.ifvg && setup.ifvg != null) {
                 val leg = setup.ifvg
                 val x0 = xOf(leg.mid - 1)
                 val x1 = xOf(min(candles.lastIndex, leg.entryIndex + 2))
@@ -353,7 +406,7 @@ fun CandlestickChart(
             }
 
             // Breaker box + level
-            if (overlays.breaker && setup.breaker != null) {
+            if (setup != null && overlays.breaker && setup.breaker != null) {
                 val leg = setup.breaker
                 val x0 = xOf(leg.from)
                 val x1 = xOf(min(candles.lastIndex, leg.entryIndex + 1))
@@ -386,7 +439,7 @@ fun CandlestickChart(
             }
 
             // Stop Hunt marker
-            if (overlays.hunt) {
+            if (setup != null && overlays.hunt && setup.sweepIndex in candles.indices) {
                 val yK = yOf(setup.keyLevel)
                 drawLine(
                     color = OsflShort.copy(alpha = 0.85f),
@@ -441,18 +494,26 @@ fun CandlestickChart(
                 )
             }
 
-            // 1:2 R:R lines
+            // 1:2 R:R lines (setup model + live trade overlay)
             if (overlays.rr) {
                 val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))
-                setup.ifvg?.let { leg ->
+                setup?.ifvg?.let { leg ->
                     drawHorizontalLine(yOf(leg.entry), plotX, plotW, OsflFg, dash)
                     drawHorizontalLine(yOf(leg.sl), plotX, plotW, OsflShort, dash)
                     drawHorizontalLine(yOf(leg.tp), plotX, plotW, OsflLong, dash)
                 }
-                setup.breaker?.let { leg ->
+                setup?.breaker?.let { leg ->
                     drawHorizontalLine(yOf(leg.entry), plotX, plotW, OsflFg, dash)
                     drawHorizontalLine(yOf(leg.sl), plotX, plotW, OsflShort, dash)
                     drawHorizontalLine(yOf(leg.tp), plotX, plotW, OsflLong, dash)
+                }
+                tradeOverlay?.let { t ->
+                    val fillDash = PathEffect.dashPathEffect(floatArrayOf(5f, 4f))
+                    drawHorizontalLine(yOf(t.entryPrice), plotX, plotW, OsflFg, fillDash)
+                    if (setup == null) {
+                        drawHorizontalLine(yOf(t.slPrice), plotX, plotW, OsflShort, dash)
+                        drawHorizontalLine(yOf(t.tpPrice), plotX, plotW, OsflLong, dash)
+                    }
                 }
             }
         }
@@ -484,7 +545,7 @@ fun CandlestickChart(
             )
             val p = extHi - ((extHi - extLo) * g) / 4.0
             drawContext.canvas.nativeCanvas.drawText(
-                OsflEngine.fmtPx(p, setup.dp),
+                OsflEngine.fmtPx(p, dp),
                 plotX + plotW + 8f,
                 y + axisTextPx * 0.35f,
                 axisPaint,
@@ -511,15 +572,22 @@ fun CandlestickChart(
         if (overlays.rr) {
             data class TagItem(val y: Float, val text: String, val color: Color)
             val tags = mutableListOf<TagItem>()
-            setup.ifvg?.let { leg ->
+            setup?.ifvg?.let { leg ->
                 tags += TagItem(yOf(leg.entry), "IFVG", OsflFg)
                 tags += TagItem(yOf(leg.sl), "STOP", OsflShort)
                 tags += TagItem(yOf(leg.tp), "2R IFVG", OsflLong)
             }
-            setup.breaker?.let { leg ->
+            setup?.breaker?.let { leg ->
                 tags += TagItem(yOf(leg.entry), "BRK", OsflFg)
                 if (setup.ifvg == null) tags += TagItem(yOf(leg.sl), "STOP", OsflShort)
                 tags += TagItem(yOf(leg.tp), "2R BRK", OsflLong)
+            }
+            tradeOverlay?.let { t ->
+                tags += TagItem(yOf(t.entryPrice), "FILL", OsflFg)
+                if (setup == null) {
+                    tags += TagItem(yOf(t.slPrice), "STOP", OsflShort)
+                    tags += TagItem(yOf(t.tpPrice), "2R TP", OsflLong)
+                }
             }
             tags.sortBy { it.y }
             var lastY = -999f
@@ -536,9 +604,10 @@ fun CandlestickChart(
             }
         }
 
-        // Last close badge
+        // Last close / live price badge
         val lastBar = candles.last()
-        val ly = yOf(lastBar.c)
+        val liveSpot = tradeOverlay?.livePrice ?: lastBar.c
+        val ly = yOf(liveSpot)
         if (ly in plotY..(plotY + plotH)) {
             val badgeColor = if (lastBar.c >= lastBar.o) OsflLong else OsflShort
             drawRect(
@@ -548,7 +617,7 @@ fun CandlestickChart(
             )
             labelPaint.color = OsflBg.toArgb()
             drawContext.canvas.nativeCanvas.drawText(
-                OsflEngine.fmtPx(lastBar.c, setup.dp),
+                OsflEngine.fmtPx(liveSpot, dp),
                 plotX + plotW + 6f,
                 ly + 5f,
                 labelPaint,
@@ -556,16 +625,17 @@ fun CandlestickChart(
         }
 
         // Top OHLC readout bar
-        val inspectedIndex = crosshair?.index ?: min(candles.lastIndex, max(a, setup.sweepIndex))
+        val defaultIdx = setup?.sweepIndex?.takeIf { it in candles.indices } ?: candles.lastIndex
+        val inspectedIndex = crosshair?.index?.coerceIn(0, candles.lastIndex) ?: min(candles.lastIndex, max(a, defaultIdx))
         val bar = candles[inspectedIndex]
         val nyBar = OsflEngine.fmtNY(bar.t)
-        val ohlcText = "${nyBar.text}   O ${OsflEngine.fmtPx(bar.o, setup.dp)}  H ${OsflEngine.fmtPx(bar.h, setup.dp)}  L ${OsflEngine.fmtPx(bar.l, setup.dp)}  C ${OsflEngine.fmtPx(bar.c, setup.dp)}"
+        val ohlcText = "${nyBar.text}   O ${OsflEngine.fmtPx(bar.o, dp)}  H ${OsflEngine.fmtPx(bar.h, dp)}  L ${OsflEngine.fmtPx(bar.l, dp)}  C ${OsflEngine.fmtPx(bar.c, dp)}"
         ohlcPaint.color = (if (bar.c >= bar.o) OsflLong else OsflShort).toArgb()
         drawContext.canvas.nativeCanvas.drawText(ohlcText, plotX, ohlcTextPx + 4f, ohlcPaint)
 
         // Active crosshair lines
         crosshair?.let { ch ->
-            val cx = xOf(ch.index)
+            val cx = xOf(ch.index.coerceIn(0, candles.lastIndex))
             val cy = yOf(ch.price).coerceIn(plotY, plotY + plotH)
             val chDash = PathEffect.dashPathEffect(floatArrayOf(4f, 6f))
             drawLine(OsflFg.copy(alpha = 0.4f), Offset(cx, plotY), Offset(cx, plotY + plotH), 1.2f, pathEffect = chDash)
@@ -573,7 +643,7 @@ fun CandlestickChart(
         }
 
         // Model map watermark
-        if (setup.isSample) {
+        if (setup?.isSample == true) {
             drawContext.canvas.nativeCanvas.drawText(
                 "Model map",
                 plotX + 12f,

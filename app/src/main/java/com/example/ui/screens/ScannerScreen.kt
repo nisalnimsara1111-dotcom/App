@@ -36,7 +36,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -69,6 +68,7 @@ import com.example.domain.model.SetupStatus
 import com.example.domain.model.TradeSetup
 import com.example.ui.components.BackgroundOnboardingDialog
 import com.example.ui.components.MacroLivePill
+import com.example.ui.components.MarketScanPipelinePanel
 import com.example.ui.components.OsflErrorBanner
 import com.example.ui.components.OsflSegChip
 import com.example.ui.theme.OsflTheme
@@ -135,17 +135,12 @@ fun ScannerScreen(
                 )
             }
 
-            if (state.scanProgress.isScanning || state.scanProgress.progressFraction > 0f) {
-                item(key = "progress") {
-                    LinearProgressIndicator(
-                        progress = { state.scanProgress.progressFraction },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp),
-                        color = OsflTheme.colors.shortAccent,
-                        trackColor = OsflTheme.colors.surfaceElevated,
-                    )
-                }
+            item(key = "scan_pipeline") {
+                MarketScanPipelinePanel(
+                    scanProgress = state.scanProgress,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                )
+                HorizontalDivider(color = OsflTheme.colors.line)
             }
 
             val bannerMsgRes = when (state.scanProgress.errorKind) {
@@ -553,13 +548,6 @@ private fun ControlsSection(
                 )
             }
         }
-
-        Text(
-            text = state.scanProgress.statusText,
-            style = MaterialTheme.typography.bodySmall,
-            color = OsflTheme.colors.muted,
-            modifier = Modifier.testTag("scan_status_text"),
-        )
     }
     HorizontalDivider(color = OsflTheme.colors.line)
 }

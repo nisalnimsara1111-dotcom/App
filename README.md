@@ -45,6 +45,10 @@ Includes:
 - **Deduplicated Local Alerts (`SetupNotificationManager` + Room `notified_setups`)**:
   - Notifies only for newly discovered **active** setups matching grade (`A & A+` or `A+ only`), `SMT only`, quiet hours, and mute status.
   - Tapping a notification opens `SetupDetailScreen` directly for that setup; tapping **Mute 1h** silences all setup alerts globally for 1 hour.
+- **Paper & Live Execution (`TradeManager` + `BinanceSignedClient` + `KeystoreCrypto`)**:
+  - **Paper Mode**: Evaluates active setups against live `/fapi/v1/ticker/price` prices, simulates TP/SL exits, and tracks realized/unrealized PnL and a resettable $100 paper balance.
+  - **Live Mode**: Prompts for Binance Futures API Key & Secret (encrypted in Android Keystore) and places isolated `SELL` market entries + `STOP_MARKET` / `TAKE_PROFIT_MARKET` brackets on `fapi.binance.com` or `testnet.binancefuture.com`.
+  - **Guardrails**: Enforces `$0.50` minimum margin per trade (default `20x` isolated leverage), max `2` concurrent open trades, and `Only SELL (Short)` trades by default.
 
 ---
 

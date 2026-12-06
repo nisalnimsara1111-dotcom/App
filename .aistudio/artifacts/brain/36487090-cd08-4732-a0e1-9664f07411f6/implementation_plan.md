@@ -1,147 +1,113 @@
-# OSFL Scanner
+# Live Charts & API Key IP-Block Diagnostics
 
-OSFL Scanner brings the "One Setup for Life" (`osfl.html`) ICT New York macro liquidity-sweep scanner to native Android using Kotlin, Jetpack Compose, and Material 3. It scans Binance USD-M perpetual futures continuously in the background during macro windows (or all day), grades setups as `A` or `A+`, renders interactive candlestick charts with full overlay diagnostics, and delivers deduplicated local alerts for new active prints.
-
-## User Review & Critical Decisions
-
-> [!IMPORTANT]
-> The core product decisions below incorporate your Phase 1 answers alongside the technical requirements from your specification. Review and click **Proceed** to start building, or request revisions if anything should change.
-
-- **Confirmed App Name**: **OSFL Scanner** (12 characters, compliant with Google Play title limits and clean on the home screen).
-- **Confirmed Navigation Structure**: Bottom navigation bar switching between **Scanner** and **Settings**, with tapping any setup row (or tapping a push notification) opening the dedicated **Setup Detail** screen.
-- **Confirmed Mute Behavior**: Tapping **Mute 1h** on a setup notification pauses all setup notifications globally for 1 hour (with an option in Settings to clear the mute early).
-- **Confirmed Pre-Macro Wake Lead-In**: When **Macro only** is active, background scanning wakes up **5 minutes before** each New York macro window starts so candle and BTC/ETH reference series are ready when the window opens.
-- **Confirmed Target SDK & Platform Baseline**: Minimum SDK **26** (Android 8.0+, native `java.time` support for `America/New_York` DST transitions) and Target SDK **35** (Android 15 foreground service and exact-alarm rules).
+Adds real-time updating candlestick charts (showing the live forming candle, trade entry, stop loss, 2R target, and live price badge) across **Paper Mode**, **Live Mode**, and **Setup Detail**, alongside an actionable Binance API-key IP-blocked diagnostic banner displaying the device's current outbound public IP.
 
 ---
 
-## 1. Overview & Core Concept
+### User Review & Critical Decisions
+
+> [!IMPORTANT] All three product choices were confirmed during Phase 1 clarification and are locked into this design.
+
+- **Confirmed Decision 1 (Live Chart Placement)**: Display a live-updating candlestick chart in **both** an expandable chart drawer inside each **Trades** card (Paper & Live) and inside **Setup Detail** when opened from Scanner or Trades.
+- **Confirmed Decision 2 (Live Feed Transport)**: Stream real-time candle and price ticks from the **Binance USD-M Futures WebSocket** (`@kline_<tf>`) with an automatic **3-second REST klines fallback** if the WebSocket fails or disconnects.
+- **Confirmed Decision 3 (IP-Blocked Error UX)**: Surface Binance `-2015` / IP-whitelist and `451`/`403` errors as a dedicated **actionable IP-block banner** on both **Trades** and **Settings**, automatically looking up and displaying the device's **current public IP** with copy and step-by-step fix instructions.
+
+---
+
+### 1. Overview & Core Concept
 
 - **What It Does**:
-  - Faithfully executes the `osfl.html` market-structure model on closed Binance USD-M perpetual candles across `5m`, `15m`, `30m`, `1h`, and `2h` timeframes.
-  - Detects stop hunts of pivot liquidity pools (`BSL` / `SSL`) inside premium/discount ranges, followed by `IFVG` (1st entry) and/or `Breaker` (2nd entry) confirmations, `BTCUSDT`/`ETHUSDT` SMT divergence, and 1:2 risk-to-reward levels.
-  - Runs automatically in the background with a foreground `dataSync` service, exact macro wakeups via `AlarmManager`, a 15-minute `WorkManager` safety net, and boot-time recovery.
-- **Target Audience**: Crypto futures traders following ICT New York macro timing who want reliable mobile alerts and an on-device chart/checklist without keeping a browser tab open.
-- **Key Value**: Zero-server, zero-API-key architecture that preserves the exact grading and timing rules of `osfl.html` while adding Doze-resilient background monitoring, duplicate-free local alerts, and touch-first candlestick charting.
+  - Turns static post-scan charts into live market monitors during active Paper and Live trading: the rightmost forming candle updates tick-by-tick (`open`, `high`, `low`, `close`, `quoteVolume`) as Binance WebSocket messages arrive, and overlays the trade's actual fill price, Stop Loss, and 2R Target directly on the chart.
+  - When Binance rejects API keys due to an IP whitelist mismatch, missing Futures permission, or regional restriction, replaces cryptic raw JSON errors with a high-contrast diagnostic banner showing the device's live outbound IPv4 address so the user can whitelist it immediately in Binance API Management.
+- **Target Audience / Persona**: Traders running OSFL Scanner in Paper or Live mode on Android mobile/Wi-Fi networks where carrier or router IPs change frequently.
+- **Key Value**: Traders visually verify live price action around their active Short entries (`$0.50` margin, max `2` concurrent) without leaving the app, and diagnose Binance IP-lock errors in seconds.
 
 ---
 
-## 2. User Experience & Visual Design
+### 2. User Experience & Visual Design
 
-### Visual Identity & Theme
+- **Key User Flows**:
+  1. **Expandable Live Chart in Trades (Paper & Live)**:
+     - Each open position card (and closed trade history card) includes a compact **Chart** toggle chip (`Expand / Collapse`) alongside **Close Market**.
+     - Expanding smoothly reveals an embedded `260.dp` live candlestick chart seeded with recent candles and streamed live via WebSocket (`LIVE · WS` green dot or `REST · 3s` amber indicator).
+     - The chart plots dashed horizontal `ENTRY`, `STOP`, `2R TP`, and live mark/last price lines, plus a **"Full Chart"** shortcut to jump into `SetupDetailScreen`.
+     - Expanding a new card automatically collapses any previously open inline chart so only one WebSocket stream runs at a time, keeping battery and data usage low.
+  2. **Live Setup Detail Chart**:
+     - Opening any setup or tapping a trade card opens `SetupDetailScreen`, which now preserves the user's zoom/pan viewport while smoothly updating the live forming candle (`closed = false`) and appending newly closed bars without resetting the camera.
+     - If an active Paper or Live trade exists for that setup, `SetupDetailScreen` displays a compact live trade status pill (`OPEN · +$0.14` / `LIVE @ ...`) and overlays the actual fill entry alongside the model levels.
+  3. **Actionable API-Key IP-Blocked Banner**:
+     - Triggered automatically whenever Binance returns error code `-2015` (*"Invalid API-key, IP, or permissions for action"*), `-2014`/`-1022` key/signature errors, or HTTP `451`/`403` region blocks during key verification, balance sync, or order placement.
+     - Displays a high-contrast `#2A1513` / `#E24B3B` diagnostic card at the top of **Trades** and inside **Settings -> Binance API Keys** with:
+       - Clear cause title (*"Binance Blocked This IP / API Key (-2015)"* or *"Region Restricted (HTTP 451)"*).
+       - Live detected **Device Public IP** (`Your IP: x.x.x.x`) with a **Copy IP** button and **Re-check** button.
+       - Concise 3-step remediation checklist (add public IP to Binance API Management whitelist, confirm **Enable Futures** is checked, verify Mainnet vs. Futures Testnet toggle matches the key).
 
-- **Aesthetic Direction**: High-contrast dark financial terminal & editorial notebook, preserving the exact palette and restraint of `osfl.html` rather than generic Material gray cards.
-- **Color Tokens**:
-  - Background: `#12140F` | Elevated Surface: `#1A1D16` | Secondary Surface: `#22261C` | Hairline Borders: `#34392C`
-  - Primary Ink: `#F3F0E6` | Muted Ink: `#A39E8F` | Faint Labels: `#6F6B5F`
-  - Bullish / Long Accent: `#2F9D62` (dim tint `14%` alpha) | Bearish / Short Accent: `#E24B3B` (dim tint `14%` alpha)
-- **Typography & Hierarchy**:
-  - **Display Title**: `IBM Plex Serif` (Italic, Medium) for the *"One Setup for Life"* masthead and `"Model map"` watermark.
-  - **UI & Tabular Data**: `IBM Plex Sans` (Regular, Medium, SemiBold) bundled locally as `.ttf` resources, using `fontFeatureSettings = "tnum"` on clocks, prices, volumes, and R:R readouts so numbers align cleanly.
-- **App Icon**: Custom adaptive launcher icon featuring a crisp stylized candlestick stop-hunt & target motif in `#2F9D62` / `#E24B3B` centered on a `#12140F` background.
-
-### Key User Flows
-
-1. **First-Run & Permissions Onboarding**:
-   - On first launch, a focused non-blocking onboarding sheet guides the user through: (a) granting `POST_NOTIFICATIONS` (Android 13+), (b) requesting exemption from battery optimization (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`) for uninterrupted scanning, (c) checking exact alarm capability (`SCHEDULE_EXACT_ALARM` on Android 12+), and (d) viewing a concise OEM Autostart guidance card (for Xiaomi, Samsung, Oppo, Vivo, OnePlus).
-2. **Scanner Screen (Home Tab)**:
-   - **Masthead**: *"One Setup for Life"* editorial header, live New York clock (`HH:mm:ss NY`), and a dynamic macro status pill (`In macro 9:50–10:10 · Xm left` with a live green dot, or `Next 9:50–10:10 · Xh Ym`).
-   - **Background Monitor Strip**: Shows whether background monitoring is active, paused until the next macro wake time, or stopped, with a quick toggle.
-   - **Controls & Filters**: Multi-select timeframe chips (`5m`, `15m`, `30m`, `1h`, `2h`), side selector (`All`, `Long`, `Short`), grade selector (`All`, `A+`, `A`), book selector (`Active`, `Recent`), minimum 24h quote volume field (`2M` default with `K`/`M`/`B` parsing), session toggles (`NY weekdays`, `Macro only` / `Any time`), primary `Scan` / `Stop` action button, linear progress bar, and symbol search box.
-   - **Setups List & Banners**: Displays a clear error/status banner with a `Retry` button on HTTP `451`/`403` (restricted region) or network failures. Shows the synthetic `MODEL` map setup before the first live scan, and sorted live setups (`Active` > `A+` > `SMT` > `Primary macro` > newest sweep) afterward.
-3. **Setup Detail Screen (Tap Row or Notification)**:
-   - **Interactive Candlestick Chart (Custom Compose `Canvas`)**: Supports horizontal drag-to-pan, two-finger pinch-to-zoom, crosshair touch inspection with live OHLC + NY timestamp header, and double-tap to re-center on the setup.
-   - **Overlay & Scale Toggles**: Independent chips for `PD` (Premium/Discount + `EQ` line), `IFVG`, `Breaker`, `Hunt` (key level + sweep arrow), `1:2` (entry, stop, 2R lines + right-axis tags), `Volume` histogram, and `Fit model` vs `Fit price` scaling. Macro candle columns are shaded subtly, with the sweep candle highlighted.
-   - **Diagnostic Rail**: Key price levels (`Entry`, `Stop`, `2R`, `Grade`), the 8-point setup checklist (`Timing/Macro`, `PD Array`, `Stop hunt`, `1st IFVG`, `2nd Breaker`, `Stop`, `1:2`, `SMT`), and the full 9-window ICT NY Macro schedule table.
-4. **Settings Screen (Settings Tab)**:
-   - **Background & Schedule**: Enable/disable background monitor, scan interval chips (`1m`, `2m`, `5m`, `15m`), and live status of exact-alarm / battery-optimization permissions with deep-link buttons to system settings.
-   - **Alert Rules**: Grade threshold (`A & A+` vs `A+ only`), `SMT only` toggle, `Sound` and `Vibration` toggles, configurable Quiet Hours (`Start` / `End` time pickers), and an indicator/reset button when `Mute 1h` is currently active.
+- **Visual Identity & Theme**:
+  - Preserves the established dark editorial palette (`#12140F` background, `#191C15` surface, `#292E23` hairline borders, `#F2F0E8` primary ink, `#2F9D62` long/live green, `#E24B3B` short/alert red) and `IBM Plex Sans` + `IBM Plex Serif` typography.
+  - Feed status pills (`WS LIVE` in `#2F9D62`, `REST 3s` in `#F2F0E8`, `CONNECTING` in `#9BA092`) follow the existing `MacroLivePill` dot-and-label style.
+  - Interactive touch targets respect `48.dp` minimum size, Material ripples, and `WindowInsets.safeDrawing` / `navigationBars` edge-to-edge padding.
 
 ---
 
-## 3. Key Product Decisions & Trade-Offs
+### 3. Key Product Decisions & Trade-Offs
 
-- **Exact JS-to-Kotlin Engine Port**:
-  - *Chosen Approach*: Port every mathematical and structural step from `osfl.html` (`pivots`, `fairValueGaps`, `atr`, `legStatus`, `smtAt`, `findSetups`, `rejectReason`, `candleMacroList`, `nextMacro`, `buildModelMap`) into pure Kotlin using `java.time.ZoneId.of("America/New_York")` for exact DST-aware NY offsets.
-  - *Why*: Ensures 100% parity with the web scanner and enables deterministic JVM unit testing against `buildModelMap()`.
-- **Hybrid Foreground Service + Exact Alarm + WorkManager Scheduling**:
-  - *Chosen Approach*: When monitoring is active and inside a live/pre-macro window (or `Any time` is selected), a `dataSync` foreground service drives the 1–15 minute coroutine scan loop. When `Macro only` is on and outside a window (minus the 5-minute lead-in), the service stops to save battery and schedules an exact wakeup via `AlarmManager.setExactAndAllowWhileIdle` (falling back gracefully to inexact/WorkManager if exact alarm permission is denied). A 15-minute `PeriodicWorkRequest` runs as a fallback if the OS terminates the process.
-  - *Why*: Meets Android 14/15 foreground service and Doze constraints while guaranteeing zero missed macro openings without draining battery overnight or on weekends.
-- **Local Room Cache + Notification Deduplication**:
-  - *Chosen Approach*: Store discovered setups, recent candles (for instant chart rendering upon notification tap or process death), and a dedicated `notified_setups` table keyed by `symbol|tf|side|sweepTime` in Room; store user filters and scanner settings in Preferences DataStore.
-  - *Why*: Guarantees the exact same setup never triggers two notifications even across app restarts, and tapping a notification opens the full candlestick chart immediately even offline.
-- **Direct OkHttp + Coroutines Pool (5 Workers)**:
-  - *Chosen Approach*: Execute `/fapi/v1/exchangeInfo`, `/fapi/v1/ticker/24hr`, and `/fapi/v1/klines` requests with OkHttp, Moshi, and a 5-worker coroutine channel with `CancellationException`-safe abort and shared per-timeframe `BTCUSDT`/`ETHUSDT` reference caching.
-  - *Why*: Mirrors the 5-worker concurrency, `429`/`418` retry backoff, and immediate abort/451/403 short-circuiting from `osfl.html`.
+- **Decision 1: Single Active Live Kline Stream**
+  - *Chosen Approach*: Stream one active `(symbol, tf, useTestnet)` WebSocket kline subscription at a time for the currently expanded Trade card or open Setup Detail view, automatically closing when collapsed or navigating away.
+  - *Why*: Eliminates background socket churn, avoids battery drain, and cleanly stays within `SetupDetail` and `Trades` lifecycles.
+  - *Alternatives Considered*: Multiplexing all open symbols in a combined stream even when charts are collapsed — unnecessary complexity since max concurrent trades is `2` and collapsed cards only need 5s price ticker updates.
+
+- **Decision 2: Seamless WebSocket-to-REST Fallback**
+  - *Chosen Approach*: Fetch an initial 120–250 bar REST snapshot (`/fapi/v1/klines` including the unclosed bar) so the chart paints immediately, then attach the OkHttp WebSocket (`wss://fstream.binance.com/ws/<symbol>@kline_<tf>` or `wss://fstream.binancefuture.com/ws/...` for Testnet). If the socket fails or goes silent for >8s, seamlessly switch to a 3-second REST poll while retrying the socket with backoff.
+  - *Why*: Ensures charts work even on restrictive corporate/mobile networks or VPNs that throttle WebSockets while delivering sub-second updates when sockets succeed.
+
+- **Decision 3: Typed API Error Classification + Lazy Public IP Lookup**
+  - *Chosen Approach*: Map Binance JSON error codes (`-2015`, `-2014`, `-1022`, `451`, `403`) into a structured `BinanceApiException.ApiKeyIpOrPermissionError` carrying raw code/message, and fetch the device's public IP from `https://api.ipify.org` only when such an error occurs (cached briefly in memory).
+  - *Why*: Avoids extra network calls during normal operation while giving the user their exact egress IP (which frequently differs from Wi-Fi local IPs and rotates on mobile carrier/VPN connections) right when Binance asks for an IP whitelist.
 
 ---
 
-## 4. Technical Architecture & Data Strategy
+### 4. Technical Architecture & Data Strategy
 
-### Architecture & Component Diagram
+- **Architecture & Component Diagram**:
 
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                          Jetpack Compose UI                             │
-│  ┌─────────────────────┐  ┌──────────────────────┐  ┌────────────────┐  │
-│  │   ScannerScreen     │  │  SetupDetailScreen   │  │ SettingsScreen │  │
-│  │ (NY Clock, Filters, │  │ (Canvas Chart, Pinch │  │ (Interval, A+, │  │
-│  │  Progress, Book)    │  │  Zoom/Pan, Checklist)│  │  Quiet Hours)  │  │
-│  └──────────┬──────────┘  └──────────┬───────────┘  └───────┬────────┘  │
-│             │                        │                      │           │
-│             ▼                        ▼                      ▼           │
-│       ScannerViewModel        DetailViewModel        SettingsViewModel  │
-└─────────────┬────────────────────────┬──────────────────────┬───────────┘
-              │                        │                      │
-              ▼                        ▼                      ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│                      Domain & Repository Layer (Hilt)                   │
-│  ┌──────────────────┐  ┌─────────────────────────┐  ┌────────────────┐  │
-│  │   OsflEngine     │  │   ScannerRepository     │  │ SettingsStore  │  │
-│  │ (Pure Kotlin ICT │  │ (5-Worker Scan Pool,    │  │ (DataStore     │  │
-│  │  Setup Detector) │  │  BTC/ETH Ref Cache)     │  │  Preferences)  │  │
-│  └────────▲─────────┘  └─────┬─────────────┬─────┘  └───────▲────────┘  │
-│           │                  │             │                │           │
-│  ┌────────┴─────────┐  ┌─────▼─────┐ ┌─────▼──────┐         │           │
-│  │ BinanceFuturesApi│  │ Room DB   │ │ Notifier & │         │           │
-│  │ (OkHttp + Moshi) │  │ (Setups,  │ │ Mute1h     ├─────────┘           │
-│  │                  │  │  Candles, │ │ Receiver   │                     │
-│  └──────────────────┘  │  Dedupe)  │ └────────────┘                     │
-│                        └───────────┘                                    │
-└─────────────────────────────────▲───────────────────────────────────────┘
-                                  │
-┌─────────────────────────────────┴───────────────────────────────────────┐
-│                    Background Execution & Scheduling                    │
-│  ┌──────────────────────┐  ┌──────────────────┐  ┌───────────────────┐  │
-│  │ ScannerForegroundSvc │  │ MacroAlarmSched  │  │ FallbackScanWorker│  │
-│  │ (dataSync Loop)      │  │ (Exact Idle Wake)│  │ (WorkManager 15m) │  │
-│  └──────────▲───────────┘  └────────┬─────────┘  └─────────┬─────────┘  │
-│             └───────────────────────┴──────────────────────┘            │
-│                         BootCompletedReceiver                           │
-└─────────────────────────────────────────────────────────────────────────┘
+```text
+┌────────────────────────────────────────────────────────────────────┐
+│                        UI Layer (Jetpack Compose)                  │
+│  ┌──────────────────────────┐    ┌──────────────────────────────┐  │
+│  │       TradesScreen       │    │      SetupDetailScreen       │  │
+│  │ • Expandable Trade Chart │    │ • Live Candles + Trade Overlay│ │
+│  │ • IP-Block Action Banner │    │ • Preserved Zoom/Pan Camera  │  │
+│  └────────────┬─────────────┘    └──────────────┬───────────────┘  │
+│               │                                 │                  │
+│  ┌────────────▼─────────────┐    ┌──────────────▼───────────────┐  │
+│  │      TradesViewModel     │    │     SetupDetailViewModel     │  │
+│  │ + SettingsViewModel      │    │   (liveCandleStream + trade) │  │
+│  └────────────┬─────────────┘    └──────────────┬───────────────┘  │
+└───────────────┼─────────────────────────────────┼──────────────────┘
+                │                                 │
+┌───────────────▼─────────────────────────────────▼──────────────────┐
+│                     Domain & Data Services                         │
+│  ┌──────────────────────────┐    ┌──────────────────────────────┐  │
+│  │   LiveCandleRepository   │    │         TradeManager         │  │
+│  │ • REST seed + 3s fallback│    │ • Structured ApiErrorState   │  │
+│  │ • OkHttp WS @kline_<tf>  │    │ • Paper/Live trade status    │  │
+│  └────────────┬─────────────┘    └──────────────┬───────────────┘  │
+│               │                                 │                  │
+│  ┌────────────▼─────────────┐    ┌──────────────▼───────────────┐  │
+│  │   BinanceFuturesClient   │    │     BinanceSignedClient      │  │
+│  │ • fetchKlines(closed/all)│    │ • Classify -2015 / 451 / 403 │  │
+│  │ • Kline WebSocket listener│   │ • PublicIpResolver (ipify)   │  │
+│  └──────────────────────────┘    └──────────────────────────────┘  │
+└────────────────────────────────────────────────────────────────────┘
 ```
 
-### Data Model & State
+- **Data Model & State**:
+  - **Live Chart Feed State**: Holds `candles: List<Candle>` (with live updating last candle), `feedSource: LiveFeedSource` (`CONNECTING`, `WEBSOCKET`, `REST_FALLBACK`, `ERROR`), and `lastTickPrice: Double?`.
+  - **Candle Camera Preservation**: Update `CandlestickChart` so live candle ticks updating the final bar (`candles.lastIndex`) or appending 1 new bar do **not** wipe out the user's current `viewStart` / `viewCount` zoom and pan state; only reset camera when `setup.id` changes or the user double-taps.
+  - **Active Trade Chart Overlay**: Optional `TradeChartOverlay(entryPrice, slPrice, tpPrice, livePrice, isShort)` parameter on `CandlestickChart` so expanded Paper/Live Trade cards render the exact fill price, stop, and 2R target even when viewing an older or sample-free trade record directly from Room.
+  - **Structured API Error State (`TradingApiError`)**: Captures `kind` (`IP_OR_PERMISSION_BLOCKED`, `RESTRICTED_REGION`, `INVALID_CREDENTIALS`, `NETWORK`, `OTHER`), `binanceCode`, `rawMessage`, `detectedPublicIp`, and `isFetchingIp` inside `TradingRuntimeStatus`, shared across both `TradesViewModel` and `SettingsViewModel`.
 
-- **Pure Engine Models**:
-  - `Candle(t, o, h, l, c, v, closed)`
-  - `MacroWindow(id, label, startMinute, endMinute, session, primary, off)`
-  - `LegConfirmation` (`IfvgLeg`, `BreakerLeg` with zone bounds, confirm index, entry index, entry, sl, tp, risk, status)
-  - `TradeSetup(id, symbol, tf, side, grade, sweepIndex, sweepTime, poolIndex, keyLevel, eq, rangeLow, rangeHigh, rangeFrom, macro, ifvg, breaker, smt, status, entry, sl, tp, entryIndex, entryTime, vol, dp, isSample)`
-- **Room Persistence**:
-  - `NotifiedSetupEntity`: Primary key `dedupeKey = "$symbol|$tf|$side|$sweepTime"`, `notifiedAtMs` — prevents duplicate alerts forever.
-  - `StoredSetupEntity` & `StoredCandleSeriesEntity`: Caches latest scan results and serialized OHLCV candles so tapping a notification or restoring after process death loads the exact chart immediately.
-- **DataStore Preferences**:
-  - Selected timeframes, side/grade/book filters, min 24h quote volume, `weekdaysOnly`, `macroOnly`, `backgroundEnabled`, `scanIntervalMinutes` (`1, 2, 5, 15`), `notifyAPlusOnly`, `notifySmtOnly`, `soundEnabled`, `vibrationEnabled`, `quietHoursEnabled`, `quietStartMinutes`, `quietEndMinutes`, `mutedUntilEpochMs`, and `onboardingDismissed`.
-
-### Interactive Component & State Mapping
-
-- **Live NY Clock & Macro Countdown**: Driven by a 1-second ticker flow using `OsflEngine.nextMacro(now)` and `OsflEngine.fmtNY(now, true)`, rendering the active macro or countdown across Scanner and Foreground Service notifications.
-- **Filter Controls (`ScannerScreen`)**: Mutate DataStore preferences and re-filter the visible setups flow reactively without re-fetching Binance unless `Scan` is triggered (or `Macro only` / `Any time` requires fetching off-macro prints).
-- **Manual & Background Scan Coordination**: A shared scan coordinator prevents overlapping foreground/manual scans, emits `ScanProgressState(isScanning, completedJobs, totalJobs, currentSymbol, statusMessage, errorType)` via `StateFlow`, and exposes an `abortScan()` handle wired to coroutine `Job.cancel()`.
-- **Notification Pipeline**: After each background or manual scan completes, active setups not yet in `notified_setups` are filtered by `A+ only`, `SMT only`, `Quiet Hours`, and `mutedUntilEpochMs`. Qualifying setups insert into `notified_setups` and post a high-importance notification with a deep-link `PendingIntent` (`setupId`) and a `"Mute 1h"` action `PendingIntent` targeting `MuteNotificationReceiver`.
-
-### Key Sequences & Dependencies
-
-- **Binance Regional & Network Handling**: HTTP `451` and `403` responses containing restricted-location/eligibility messages immediately abort remaining workers and surface a clear banner explaining that Binance Futures is blocked in the current region (with a `Retry` action and guidance in `README.md`).
-- **Libraries & Build Setup**: Hilt (DI + WorkManager integration), WorkManager, Room (KSP), Preferences DataStore, Navigation Compose (type-safe `@Serializable` routes), OkHttp, Moshi (KSP codegen), Jetpack Compose Material 3, and Robolectric + JUnit4 + Coroutines Test for `buildModelMap()` and engine verification.
+- **Interactive Component & State Mapping**:
+  - **Trades Card Chart Toggle**: Tapping `Chart` sets `expandedTradeId` in `TradesViewModel`, starting a `flatMapLatest` live candle stream for that trade's `(symbol, tf, testnet)` and feeding updates into the card's embedded `CandlestickChart` (with `TradeChartOverlay`) plus feeding the latest close into unrealized PnL display; tapping again collapses and cancels the stream.
+  - **Setup Detail Live Feed**: `SetupDetailViewModel` merges cached Room candles with a live `LiveCandleRepository.streamCandles(...)` flow whenever `setup != null && !setup.isSample`, plus observes any matching trade from `TradeManager.allTradesFlow` to display live trade PnL and entry line.
+  - **IP-Block Diagnostic Banner**: When `BinanceSignedClient` catches Binance `-2015` (or `451`/`403`), `TradeManager` populates `TradingRuntimeStatus.apiError` and triggers a non-blocking lookup on `https://api.ipify.org`. Users can tap **Copy IP** (copies via `LocalClipboardManager`), **Settings / Keys** to adjust Testnet or keys, or **Retry** to re-verify immediately.

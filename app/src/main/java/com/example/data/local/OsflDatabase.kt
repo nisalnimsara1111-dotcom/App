@@ -37,6 +37,55 @@ data class StoredCandleSeriesEntity(
     val updatedAtMs: Long,
 )
 
+@Entity(tableName = "trades")
+data class TradeEntity(
+    @PrimaryKey val id: String,
+    val setupId: String,
+    val mode: String, // "paper" or "live"
+    val symbol: String,
+    val tf: String,
+    val grade: String,
+    val side: String, // "short"
+    val status: String, // "OPEN", "WIN_TP", "LOSS_SL", "CLOSED_MANUAL"
+    val marginUsdt: Double,
+    val leverage: Int,
+    val notionalUsdt: Double,
+    val quantity: Double,
+    val entryPrice: Double,
+    val slPrice: Double,
+    val tpPrice: Double,
+    val lastPrice: Double,
+    val exitPrice: Double?,
+    val realizedPnlUsdt: Double,
+    val unrealizedPnlUsdt: Double,
+    val dp: Int,
+    val openedAtMs: Long,
+    val closedAtMs: Long?,
+    val entryOrderId: Long? = null,
+    val slOrderId: Long? = null,
+    val tpOrderId: Long? = null,
+    val notes: String? = null,
+) {
+    val isOpen: Boolean get() = status == STATUS_OPEN
+
+    companion object {
+        const val STATUS_OPEN = "OPEN"
+        const val STATUS_WIN_TP = "WIN_TP"
+        const val STATUS_LOSS_SL = "LOSS_SL"
+        const val STATUS_CLOSED_MANUAL = "CLOSED_MANUAL"
+    }
+}
+
+@Entity(tableName = "symbol_rules")
+data class SymbolRuleEntity(
+    @PrimaryKey val symbol: String,
+    val tickSize: String,
+    val stepSize: String,
+    val minQty: Double,
+    val minNotional: Double,
+    val updatedAtMs: Long,
+)
+
 @Dao
 interface OsflDao {
 
@@ -77,6 +126,32 @@ interface OsflDao {
 
     @Query("SELECT * FROM stored_candles WHERE seriesKey = :seriesKey LIMIT 1")
     suspend fun getCandleSeries(seriesKey: String): StoredCandleSeriesEntity?
+
+    // Trades
+    @Query("SELECT * FROM trades ORDER BY openedAtMs DESC")
+    fun observeAllTrades(): Flow<List<TradeEntity>>
+
+    @Query("SELECT * FROM trades WHERE mode = :mode AND status = 'OPEN'")
+    suspend fun getOpenTradesByMode(mode: String): List<TradeEntity>
+
+    @Query("SELECT * FROM trades WHERE id = :id LIMIT 1")
+    suspend fun getTradeById(id: String): TradeEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM trades WHERE id = :id)")
+    suspend fun tradeExists(id: String): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTrade(trade: TradeEntity)
+
+    @Query("DELETE FROM trades WHERE mode = 'paper'")
+    suspend fun clearPaperTrades()
+
+    // Symbol trading rules
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSymbolRules(rules: List<SymbolRuleEntity>)
+
+    @Query("SELECT * FROM symbol_rules WHERE symbol = :symbol LIMIT 1")
+    suspend fun getSymbolRule(symbol: String): SymbolRuleEntity?
 }
 
 @Database(
@@ -84,8 +159,10 @@ interface OsflDao {
         NotifiedSetupEntity::class,
         StoredSetupEntity::class,
         StoredCandleSeriesEntity::class,
+        TradeEntity::class,
+        SymbolRuleEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class OsflDatabase : RoomDatabase() {

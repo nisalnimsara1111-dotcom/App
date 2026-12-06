@@ -15,6 +15,8 @@ import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okio.BufferedSource
 import java.io.IOException
 import javax.inject.Inject
@@ -25,7 +27,12 @@ import kotlin.coroutines.resumeWithException
 sealed class BinanceApiException(message: String) : Exception(message) {
     data object RestrictedRegion : BinanceApiException("Binance refused this network (restricted region).")
     data object NetworkError : BinanceApiException("Could not reach the Binance futures API.")
-    data class HttpError(val code: Int) : BinanceApiException("Binance HTTP error $code")
+    data class ApiKeyIpOrPermissionError(val binanceCode: Int, val detail: String) :
+        BinanceApiException(detail.ifBlank { "Binance rejected API key, IP whitelist, or Futures permission ($binanceCode)." })
+    data class InvalidCredentialsError(val binanceCode: Int, val detail: String) :
+        BinanceApiException(detail.ifBlank { "Invalid Binance API key format or signature ($binanceCode)." })
+    data class HttpError(val code: Int, val detail: String = "") :
+        BinanceApiException(detail.ifBlank { "Binance HTTP error $code" })
     data object RateLimited : BinanceApiException("Binance rate limited")
 }
 
@@ -57,18 +64,66 @@ data class ExchangeSymbolDto(
         isPreMarket = isPreMarket == true,
         tickSize = filters?.firstOrNull { it.filterType == "PRICE_FILTER" }?.tickSize,
     )
+
+    fun toSymbolPrecision(): SymbolTradingRules {
+        val priceFilter = filters?.firstOrNull { it.filterType == "PRICE_FILTER" }
+        val lotFilter = filters?.firstOrNull { it.filterType == "LOT_SIZE" }
+        val notionalFilter = filters?.firstOrNull { it.filterType == "MIN_NOTIONAL" }
+        return SymbolTradingRules(
+            symbol = symbol,
+            tickSize = priceFilter?.tickSize ?: "0.01",
+            stepSize = lotFilter?.stepSize ?: "0.001",
+            minQty = lotFilter?.minQty?.toDoubleOrNull() ?: 0.0,
+            minNotional = notionalFilter?.notional?.toDoubleOrNull() ?: 5.0,
+        )
+    }
 }
 
 @JsonClass(generateAdapter = true)
 data class SymbolFilterDto(
     val filterType: String = "",
     val tickSize: String? = null,
+    val stepSize: String? = null,
+    val minQty: String? = null,
+    val notional: String? = null,
+)
+
+data class SymbolTradingRules(
+    val symbol: String,
+    val tickSize: String,
+    val stepSize: String,
+    val minQty: Double,
+    val minNotional: Double,
 )
 
 @JsonClass(generateAdapter = true)
 data class Ticker24hrDto(
     val symbol: String = "",
     val quoteVolume: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class TickerPriceDto(
+    val symbol: String = "",
+    val price: String = "0",
+)
+
+@JsonClass(generateAdapter = true)
+data class WsKlineEnvelope(
+    val e: String? = null,
+    val k: WsKlinePayload? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class WsKlinePayload(
+    val t: Long = 0L,
+    val o: String = "0",
+    val h: String = "0",
+    val l: String = "0",
+    val c: String = "0",
+    val q: String? = null,
+    val v: String? = null,
+    val x: Boolean = false,
 )
 
 @Singleton
@@ -80,23 +135,75 @@ class BinanceFuturesClient @Inject constructor(
     private val tickerListAdapter = moshi.adapter<List<Ticker24hrDto>>(
         Types.newParameterizedType(List::class.java, Ticker24hrDto::class.java),
     )
+    private val priceListAdapter = moshi.adapter<List<TickerPriceDto>>(
+        Types.newParameterizedType(List::class.java, TickerPriceDto::class.java),
+    )
+    private val wsKlineAdapter = moshi.adapter(WsKlineEnvelope::class.java)
 
-    suspend fun fetchExchangeInfo(): ExchangeInfoResponse =
-        apiGet("/fapi/v1/exchangeInfo") { source ->
+    suspend fun fetchExchangeInfo(useTestnet: Boolean = false): ExchangeInfoResponse =
+        apiGet("/fapi/v1/exchangeInfo", useTestnet) { source ->
             exchangeInfoAdapter.fromJson(source) ?: throw BinanceApiException.HttpError(500)
         }
 
     suspend fun fetch24hrTickers(): List<Ticker24hrDto> =
-        apiGet("/fapi/v1/ticker/24hr") { source ->
+        apiGet("/fapi/v1/ticker/24hr", false) { source ->
             tickerListAdapter.fromJson(source) ?: throw BinanceApiException.HttpError(500)
         }
 
-    suspend fun fetchKlines(symbol: String, tf: String, limit: Int = 500): List<Candle> {
+    suspend fun fetchAllPrices(useTestnet: Boolean = false): Map<String, Double> =
+        apiGet("/fapi/v1/ticker/price", useTestnet) { source ->
+            val list = priceListAdapter.fromJson(source) ?: throw BinanceApiException.HttpError(500)
+            val map = HashMap<String, Double>(list.size)
+            for (item in list) {
+                val p = item.price.toDoubleOrNull()
+                if (p != null && p > 0.0) map[item.symbol] = p
+            }
+            map
+        }
+
+    suspend fun fetchKlines(
+        symbol: String,
+        tf: String,
+        limit: Int = 500,
+        useTestnet: Boolean = false,
+    ): List<Candle> {
         val dur = OsflEngine.TF_MS[tf] ?: throw IllegalArgumentException("Unsupported tf: $tf")
         val now = System.currentTimeMillis()
-        return apiGet("/fapi/v1/klines?symbol=$symbol&interval=$tf&limit=$limit") { source ->
+        return apiGet("/fapi/v1/klines?symbol=$symbol&interval=$tf&limit=$limit", useTestnet) { source ->
             parseKlines(source, dur, now)
         }
+    }
+
+    fun openKlineWebSocket(
+        symbol: String,
+        tf: String,
+        useTestnet: Boolean = false,
+        listener: WebSocketListener,
+    ): WebSocket {
+        val wsBase = if (useTestnet) WS_TESTNET_URL else WS_BASE_URL
+        val request = Request.Builder()
+            .url("$wsBase/ws/${symbol.lowercase()}@kline_$tf")
+            .build()
+        return okHttpClient.newWebSocket(request, listener)
+    }
+
+    fun parseWsKlineEvent(rawJson: String): Candle? {
+        val env = runCatching { wsKlineAdapter.fromJson(rawJson) }.getOrNull() ?: return null
+        val k = env.k ?: return null
+        val o = k.o.toDoubleOrNull() ?: return null
+        val h = k.h.toDoubleOrNull() ?: return null
+        val l = k.l.toDoubleOrNull() ?: return null
+        val c = k.c.toDoubleOrNull() ?: return null
+        val vol = (k.q ?: k.v)?.toDoubleOrNull() ?: 0.0
+        return Candle(
+            t = k.t,
+            o = o,
+            h = h,
+            l = l,
+            c = c,
+            v = vol,
+            closed = k.x,
+        )
     }
 
     private fun parseKlines(source: BufferedSource, durMs: Long, nowMs: Long): List<Candle> {
@@ -141,11 +248,12 @@ class BinanceFuturesClient @Inject constructor(
         return result
     }
 
-    private suspend fun <T> apiGet(path: String, parser: (BufferedSource) -> T): T {
+    private suspend fun <T> apiGet(path: String, useTestnet: Boolean, parser: (BufferedSource) -> T): T {
+        val base = if (useTestnet) TESTNET_URL else BASE_URL
         var lastStatus = 0
         for (attempt in 0 until 4) {
             val request = Request.Builder()
-                .url(BASE_URL + path)
+                .url(base + path)
                 .header("Cache-Control", "no-store")
                 .get()
                 .build()
@@ -162,7 +270,6 @@ class BinanceFuturesClient @Inject constructor(
                 val code = res.code
                 if (code == 429 || code == 418) {
                     lastStatus = code
-                    // fall through to backoff outside use block
                 } else if (code == 451) {
                     throw BinanceApiException.RestrictedRegion
                 } else if (code == 403) {
@@ -215,6 +322,9 @@ class BinanceFuturesClient @Inject constructor(
 
     companion object {
         const val BASE_URL = "https://fapi.binance.com"
+        const val TESTNET_URL = "https://testnet.binancefuture.com"
+        const val WS_BASE_URL = "wss://fstream.binance.com"
+        const val WS_TESTNET_URL = "wss://fstream.binancefuture.com"
         private val RESTRICTED_REGEX = Regex("restricted location|Eligibility", RegexOption.IGNORE_CASE)
     }
 }
