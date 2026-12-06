@@ -1,0 +1,6 @@
+{
+  "name": "OSFL Scanner",
+  "description": "One Setup for Life ICT New York macro liquidity-sweep scanner for Binance USD-M perpetual futures with background scanning and local alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

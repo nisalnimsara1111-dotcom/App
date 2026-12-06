@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">OSFL Scanner</string>
+    <string name="kicker_text">USDT-M PERPETUALS · NY MACRO MODEL · MIN 2M</string>
+    <string name="hero_title">One Setup for Life</string>
+    <string name="hero_subtitle">Stop hunt into a premium or discount PD array, then IFVG and breaker. Enter on the next candle open. Stop at the hunt. Aim 1:2.</string>
+    <string name="nav_scanner">Scanner</string>
+    <string name="nav_settings">Settings</string>
+    <string name="action_scan">Scan Binance</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_mute_1h">Mute 1h</string>
+    <string name="channel_scan_name">Background Scanner</string>
+    <string name="channel_scan_desc">Ongoing indicator while OSFL Scanner monitors Binance USD-M futures.</string>
+    <string name="channel_alert_name">Trade Setups</string>
+    <string name="channel_alert_desc">High-priority alerts when a new active OSFL setup is confirmed.</string>
+    <string name="error_restricted_region">Binance refused this network (restricted region). The scan calls the public USD-M futures API directly and requires a region or VPN where Binance futures is reachable.</string>
+    <string name="error_network">Could not reach the Binance futures API. Check your connection and retry.</string>
+    <string name="error_http">Binance returned an unexpected response. Retry in a moment.</string>
+    <string name="onboarding_title">Background Scanning Setup</string>
+    <string name="onboarding_notifications_title">1. Enable Notifications</string>
+    <string name="onboarding_notifications_desc">Required on Android 13+ so active A/A+ setups alert you immediately and the foreground monitor stays visible.</string>
+    <string name="onboarding_battery_title">2. Disable Battery Optimization</string>
+    <string name="onboarding_battery_desc">Allows the foreground scanner to run reliably during Doze and macro windows without being throttled.</string>
+    <string name="onboarding_exact_alarm_title">3. Exact Macro Wakeups</string>
+    <string name="onboarding_exact_alarm_desc">Used when Macro only is enabled to wake the scanner 5 minutes before each NY macro window opens.</string>
+    <string name="onboarding_oem_title">4. OEM Autostart Hint</string>
+    <string name="onboarding_oem_desc">On Xiaomi (MIUI/HyperOS), Oppo/Realme (ColorOS), Vivo, OnePlus, or Samsung devices, allow Autostart / Background Activity in system App Info so the monitor restarts cleanly after reboot.</string>
+</resources>

@@ -1,0 +1,601 @@
+package com.example.ui.components
+
+import android.graphics.Paint
+import android.graphics.Typeface
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.res.ResourcesCompat
+import com.example.R
+import com.example.domain.engine.OsflEngine
+import com.example.domain.model.Candle
+import com.example.domain.model.SetupSide
+import com.example.domain.model.TradeSetup
+import com.example.ui.theme.OsflBg
+import com.example.ui.theme.OsflFaint
+import com.example.ui.theme.OsflFg
+import com.example.ui.theme.OsflLine
+import com.example.ui.theme.OsflLong
+import com.example.ui.theme.OsflMuted
+import com.example.ui.theme.OsflShort
+import com.example.ui.theme.OsflTheme
+import com.example.ui.viewmodel.ChartFitMode
+import com.example.ui.viewmodel.ChartOverlays
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+private data class CrosshairState(
+    val index: Int,
+    val price: Double,
+)
+
+@Composable
+fun CandlestickChart(
+    setup: TradeSetup,
+    candles: List<Candle>,
+    overlays: ChartOverlays,
+    fitMode: ChartFitMode,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val sansTypeface = remember(context) {
+        ResourcesCompat.getFont(context, R.font.ibm_plex_sans) ?: Typeface.DEFAULT
+    }
+    val serifTypeface = remember(context) {
+        ResourcesCompat.getFont(context, R.font.ibm_plex_serif) ?: Typeface.SERIF
+    }
+
+    var viewCount by remember(setup.id, candles.size) {
+        mutableFloatStateOf(min(78, candles.size).coerceAtLeast(20).toFloat())
+    }
+    var viewStart by remember(setup.id, candles.size) {
+        val count = min(78, candles.size).coerceAtLeast(20)
+        val initialStart = max(0f, setup.sweepIndex - count * 0.62f)
+        val maxStart = max(0f, (candles.size - count).toFloat())
+        mutableFloatStateOf(initialStart.coerceIn(0f, maxStart))
+    }
+    var crosshair by remember(setup.id) { mutableStateOf<CrosshairState?>(null) }
+    var lastTapTimeMs by remember { mutableStateOf(0L) }
+    var canvasWidthPx by remember { mutableFloatStateOf(1f) }
+    var canvasHeightPx by remember { mutableFloatStateOf(1f) }
+    var lastChartBounds by remember { mutableStateOf(Pair(0.0, 1.0)) }
+
+    LaunchedEffect(setup.id, candles.size) {
+        val count = min(78, candles.size).coerceAtLeast(20).toFloat()
+        viewCount = count
+        val maxStart = max(0f, candles.size - count)
+        viewStart = max(0f, setup.sweepIndex - count * 0.62f).coerceIn(0f, maxStart)
+    }
+
+    if (candles.isEmpty()) {
+        Box(
+            modifier = modifier
+                .background(OsflBg)
+                .border(1.dp, OsflLine),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "Candle tape unavailable offline. Re-scan to load series.",
+                color = OsflMuted,
+            )
+        }
+        return
+    }
+
+    val padLeftPx = with(density) { 8.dp.toPx() }
+    val padRightPx = with(density) { 78.dp.toPx() }
+    val padTopPx = with(density) { 26.dp.toPx() }
+    val padBottomVolPx = with(density) { 72.dp.toPx() }
+    val padBottomNoVolPx = with(density) { 28.dp.toPx() }
+    val volHeightPx = with(density) { 42.dp.toPx() }
+    val volBottomOffsetPx = with(density) { 22.dp.toPx() }
+
+    val labelTextPx = with(density) { 10.sp.toPx() }
+    val axisTextPx = with(density) { 11.sp.toPx() }
+    val ohlcTextPx = with(density) { 11.5.sp.toPx() }
+    val watermarkTextPx = with(density) { 20.sp.toPx() }
+
+    Canvas(
+        modifier = modifier
+            .fillMaxSize()
+            .background(OsflTheme.colors.bg)
+            .testTag("setup_candlestick_canvas")
+            .pointerInput(setup.id, candles.size, overlays.volume) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val nowTap = System.currentTimeMillis()
+                    if (nowTap - lastTapTimeMs < 280L) {
+                        val resetCount = min(78, candles.size).coerceAtLeast(20).toFloat()
+                        viewCount = resetCount
+                        val maxStart = max(0f, candles.size - resetCount)
+                        viewStart = max(0f, setup.sweepIndex - resetCount * 0.62f).coerceIn(0f, maxStart)
+                        crosshair = null
+                    }
+                    lastTapTimeMs = nowTap
+
+                    var totalMove = 0f
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        val plotW = max(20f, canvasWidthPx - padLeftPx - padRightPx)
+                        val padBottom = if (overlays.volume) padBottomVolPx else padBottomNoVolPx
+                        val plotH = max(20f, canvasHeightPx - padTopPx - padBottom)
+
+                        if (pressedCount >= 2) {
+                            val zoom = event.calculateZoom()
+                            val pan = event.calculatePan()
+                            if (zoom != 1f || pan.x != 0f) {
+                                val oldCount = viewCount
+                                val newCount = (oldCount / zoom).coerceIn(20f, candles.size.toFloat())
+                                val centroidX = event.changes.filter { it.pressed }.map { it.position.x }.average().toFloat()
+                                val frac = ((centroidX - padLeftPx) / plotW).coerceIn(0f, 1f)
+                                val anchorIdx = viewStart + frac * oldCount
+                                val newStart = anchorIdx - frac * newCount - (pan.x / (plotW / newCount))
+                                viewCount = newCount
+                                viewStart = newStart.coerceIn(0f, max(0f, candles.size - newCount))
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            }
+                        } else if (pressedCount == 1) {
+                            val change = event.changes.firstOrNull { it.pressed }
+                            if (change != null) {
+                                val dx = change.position.x - change.previousPosition.x
+                                totalMove += abs(dx)
+                                if (abs(dx) > 0.5f) {
+                                    val shiftBars = -dx / (plotW / viewCount)
+                                    val maxStart = max(0f, candles.size - viewCount)
+                                    viewStart = (viewStart + shiftBars).coerceIn(0f, maxStart)
+                                    change.consume()
+                                }
+                                val frac = ((change.position.x - padLeftPx) / plotW).coerceIn(0f, 0.9999f)
+                                val idx = floor(viewStart + frac * viewCount).toInt().coerceIn(0, candles.lastIndex)
+                                val (loP, hiP) = lastChartBounds
+                                val price = hiP - ((change.position.y - padTopPx) / plotH) * (hiP - loP)
+                                crosshair = CrosshairState(idx, price)
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            },
+    ) {
+        canvasWidthPx = size.width
+        canvasHeightPx = size.height
+        val padBottom = if (overlays.volume) padBottomVolPx else padBottomNoVolPx
+        val plotX = padLeftPx
+        val plotY = padTopPx
+        val plotW = max(20f, size.width - padLeftPx - padRightPx)
+        val plotH = max(20f, size.height - padTopPx - padBottom)
+        val volY = size.height - volBottomOffsetPx - volHeightPx
+
+        val count = viewCount.coerceIn(20f, candles.size.toFloat())
+        val start = viewStart.coerceIn(0f, max(0f, candles.size - count))
+        val a = max(0, floor(start).toInt())
+        val b = min(candles.size, ceil(start + count).toInt())
+
+        var lo = Double.POSITIVE_INFINITY
+        var hi = Double.NEGATIVE_INFINITY
+        var maxV = 0.0
+        for (i in a until b) {
+            lo = min(lo, candles[i].l)
+            hi = max(hi, candles[i].h)
+            maxV = max(maxV, candles[i].v)
+        }
+        if (fitMode == ChartFitMode.MODEL) {
+            val extras = listOfNotNull(
+                setup.keyLevel,
+                setup.eq,
+                setup.rangeLow,
+                setup.rangeHigh,
+                setup.sl,
+                setup.tp,
+                setup.ifvg?.tp,
+                setup.ifvg?.sl,
+                setup.breaker?.tp,
+                setup.breaker?.sl,
+            )
+            for (p in extras) {
+                if (p.isFinite()) {
+                    lo = min(lo, p)
+                    hi = max(hi, p)
+                }
+            }
+        }
+        if (!(hi > lo)) {
+            lo = 0.0
+            hi = 1.0
+        }
+        val padRange = (hi - lo) * 0.08
+        val extLo = lo - padRange
+        val extHi = hi + padRange
+        lastChartBounds = extLo to extHi
+
+        fun yOf(p: Double): Float = plotY + (((extHi - p) / (extHi - extLo)) * plotH).toFloat()
+        fun xOf(i: Int): Float = plotX + (((i - start + 0.5f) / count) * plotW)
+        val cw = max(2f, (plotW / count) * 0.68f)
+
+        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = sansTypeface
+            textSize = labelTextPx
+            isFakeBoldText = true
+        }
+        val axisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = sansTypeface
+            textSize = axisTextPx
+            color = OsflMuted.toArgb()
+        }
+        val ohlcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = sansTypeface
+            textSize = ohlcTextPx
+        }
+        val watermarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(serifTypeface, Typeface.ITALIC)
+            textSize = watermarkTextPx
+            color = OsflFg.copy(alpha = 0.28f).toArgb()
+        }
+
+        clipRect(left = plotX, top = plotY, right = plotX + plotW, bottom = plotY + plotH) {
+            // PD zones & EQ line
+            if (overlays.pd) {
+                val x0 = xOf(setup.rangeFrom) - cw
+                val x1 = xOf(min(candles.lastIndex, setup.sweepIndex + 8)) + cw
+                val yEq = yOf(setup.eq)
+                val yHi = yOf(setup.rangeHigh)
+                val yLo = yOf(setup.rangeLow)
+                val isShort = setup.side == SetupSide.SHORT
+
+                val premColor = if (isShort) OsflShort.copy(alpha = 0.10f) else OsflLong.copy(alpha = 0.08f)
+                val discColor = if (isShort) OsflLong.copy(alpha = 0.07f) else OsflShort.copy(alpha = 0.08f)
+
+                drawRect(
+                    color = premColor,
+                    topLeft = Offset(x0, min(yHi, yEq)),
+                    size = Size(max(1f, x1 - x0), abs(yEq - yHi)),
+                )
+                drawRect(
+                    color = discColor,
+                    topLeft = Offset(x0, min(yEq, yLo)),
+                    size = Size(max(1f, x1 - x0), abs(yLo - yEq)),
+                )
+                drawLine(
+                    color = OsflFg.copy(alpha = 0.35f),
+                    start = Offset(x0, yEq),
+                    end = Offset(x1, yEq),
+                    strokeWidth = 1.5f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 8f)),
+                )
+                labelPaint.color = OsflFaint.toArgb()
+                drawContext.canvas.nativeCanvas.drawText("EQ", x0 + 6f, yEq - 6f, labelPaint)
+                drawContext.canvas.nativeCanvas.drawText(
+                    if (isShort) "PREMIUM" else "DISCOUNT",
+                    x0 + 6f,
+                    min(yHi, yEq) + labelTextPx + 4f,
+                    labelPaint,
+                )
+            }
+
+            // Macro column shading
+            val dur = OsflEngine.TF_MS[setup.tf] ?: 900_000L
+            val slotW = plotW / count
+            for (i in a until b) {
+                val macros = OsflEngine.candleMacroList(candles[i].t, dur)
+                if (macros.isEmpty()) continue
+                val strong = i == setup.sweepIndex
+                val colColor = if (strong) OsflShort.copy(alpha = 0.14f) else OsflFg.copy(alpha = 0.04f)
+                drawRect(
+                    color = colColor,
+                    topLeft = Offset(xOf(i) - slotW / 2f, plotY),
+                    size = Size(slotW, plotH),
+                )
+            }
+
+            // IFVG box
+            if (overlays.ifvg && setup.ifvg != null) {
+                val leg = setup.ifvg
+                val x0 = xOf(leg.mid - 1)
+                val x1 = xOf(min(candles.lastIndex, leg.entryIndex + 2))
+                val y0 = yOf(leg.high)
+                val y1 = yOf(leg.low)
+                val rectW = max(12f, x1 - x0)
+                val rectH = max(2f, abs(y1 - y0))
+                val topY = min(y0, y1)
+                val strokeColor = if (setup.side == SetupSide.SHORT) OsflShort else OsflLong
+                drawRect(
+                    color = strokeColor.copy(alpha = 0.20f),
+                    topLeft = Offset(x0, topY),
+                    size = Size(rectW, rectH),
+                )
+                drawRect(
+                    color = strokeColor,
+                    topLeft = Offset(x0, topY),
+                    size = Size(rectW, rectH),
+                    style = Stroke(width = 2f),
+                )
+                labelPaint.color = strokeColor.toArgb()
+                drawContext.canvas.nativeCanvas.drawText("IFVG", x0 + 6f, topY + labelTextPx + 4f, labelPaint)
+            }
+
+            // Breaker box + level
+            if (overlays.breaker && setup.breaker != null) {
+                val leg = setup.breaker
+                val x0 = xOf(leg.from)
+                val x1 = xOf(min(candles.lastIndex, leg.entryIndex + 1))
+                val y0 = yOf(leg.zoneHigh)
+                val y1 = yOf(leg.zoneLow)
+                val rectW = max(12f, x1 - x0)
+                val rectH = max(2f, abs(y1 - y0))
+                val topY = min(y0, y1)
+                drawRect(
+                    color = OsflFg.copy(alpha = 0.08f),
+                    topLeft = Offset(x0, topY),
+                    size = Size(rectW, rectH),
+                )
+                drawRect(
+                    color = OsflFg.copy(alpha = 0.70f),
+                    topLeft = Offset(x0, topY),
+                    size = Size(rectW, rectH),
+                    style = Stroke(width = 1.5f),
+                )
+                val yLevel = yOf(leg.level)
+                drawLine(
+                    color = OsflFg.copy(alpha = 0.70f),
+                    start = Offset(xOf(setup.rangeFrom), yLevel),
+                    end = Offset(plotX + plotW, yLevel),
+                    strokeWidth = 1.5f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
+                )
+                labelPaint.color = OsflFg.toArgb()
+                drawContext.canvas.nativeCanvas.drawText("BREAKER", x0 + 6f, max(y0, y1) - 6f, labelPaint)
+            }
+
+            // Stop Hunt marker
+            if (overlays.hunt) {
+                val yK = yOf(setup.keyLevel)
+                drawLine(
+                    color = OsflShort.copy(alpha = 0.85f),
+                    start = Offset(xOf(setup.poolIndex), yK),
+                    end = Offset(xOf(setup.sweepIndex) + 32f, yK),
+                    strokeWidth = 1.8f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 6f)),
+                )
+                val sx = xOf(setup.sweepIndex)
+                val isShort = setup.side == SetupSide.SHORT
+                val sy = if (isShort) yOf(candles[setup.sweepIndex].h) - 4f else yOf(candles[setup.sweepIndex].l) + 4f
+                val triColor = if (isShort) OsflShort else OsflLong
+                val tri = Path().apply {
+                    moveTo(sx, sy)
+                    if (isShort) {
+                        lineTo(sx - 9f, sy - 14f)
+                        lineTo(sx + 9f, sy - 14f)
+                    } else {
+                        lineTo(sx - 9f, sy + 14f)
+                        lineTo(sx + 9f, sy + 14f)
+                    }
+                    close()
+                }
+                drawPath(tri, color = triColor)
+                labelPaint.color = triColor.toArgb()
+                drawContext.canvas.nativeCanvas.drawText(
+                    if (isShort) "STOP HUNT · BSL" else "STOP HUNT · SSL",
+                    sx + 12f,
+                    if (isShort) sy - 14f else sy + 20f,
+                    labelPaint,
+                )
+            }
+
+            // Candlesticks
+            for (i in a until b) {
+                val c = candles[i]
+                val x = xOf(i)
+                val up = c.c >= c.o
+                val color = if (up) OsflLong else OsflShort
+                drawLine(
+                    color = color,
+                    start = Offset(x, yOf(c.h)),
+                    end = Offset(x, yOf(c.l)),
+                    strokeWidth = max(1.5f, cw * 0.16f),
+                )
+                val yTop = yOf(max(c.o, c.c))
+                val yBot = yOf(min(c.o, c.c))
+                drawRect(
+                    color = color,
+                    topLeft = Offset(x - cw / 2f, yTop),
+                    size = Size(cw, max(2f, yBot - yTop)),
+                )
+            }
+
+            // 1:2 R:R lines
+            if (overlays.rr) {
+                val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))
+                setup.ifvg?.let { leg ->
+                    drawHorizontalLine(yOf(leg.entry), plotX, plotW, OsflFg, dash)
+                    drawHorizontalLine(yOf(leg.sl), plotX, plotW, OsflShort, dash)
+                    drawHorizontalLine(yOf(leg.tp), plotX, plotW, OsflLong, dash)
+                }
+                setup.breaker?.let { leg ->
+                    drawHorizontalLine(yOf(leg.entry), plotX, plotW, OsflFg, dash)
+                    drawHorizontalLine(yOf(leg.sl), plotX, plotW, OsflShort, dash)
+                    drawHorizontalLine(yOf(leg.tp), plotX, plotW, OsflLong, dash)
+                }
+            }
+        }
+
+        // Volume histogram
+        if (overlays.volume && maxV > 0.0) {
+            for (i in a until b) {
+                val c = candles[i]
+                val x = xOf(i)
+                val vh = ((c.v / maxV) * volHeightPx).toFloat()
+                val col = (if (c.c >= c.o) OsflLong else OsflShort).copy(alpha = 0.55f)
+                drawRect(
+                    color = col,
+                    topLeft = Offset(x - cw / 2f, volY + volHeightPx - vh),
+                    size = Size(cw, vh),
+                )
+            }
+        }
+
+        // Grid + right-axis price ticks
+        axisPaint.textAlign = Paint.Align.LEFT
+        for (g in 0..4) {
+            val y = plotY + (plotH * g) / 4f
+            drawLine(
+                color = OsflLine,
+                start = Offset(plotX, y),
+                end = Offset(plotX + plotW, y),
+                strokeWidth = 1f,
+            )
+            val p = extHi - ((extHi - extLo) * g) / 4.0
+            drawContext.canvas.nativeCanvas.drawText(
+                OsflEngine.fmtPx(p, setup.dp),
+                plotX + plotW + 8f,
+                y + axisTextPx * 0.35f,
+                axisPaint,
+            )
+        }
+
+        // Bottom NY time axis
+        val slotPx = plotW / count
+        val step = max(1, (140f / slotPx).roundToInt())
+        axisPaint.textAlign = Paint.Align.CENTER
+        var ti = a
+        while (ti < b) {
+            val ny = OsflEngine.fmtNY(candles[ti].t)
+            drawContext.canvas.nativeCanvas.drawText(
+                ny.clock,
+                xOf(ti),
+                size.height - 6f,
+                axisPaint,
+            )
+            ti += step
+        }
+
+        // Right-axis R:R tags (collision-avoiding)
+        if (overlays.rr) {
+            data class TagItem(val y: Float, val text: String, val color: Color)
+            val tags = mutableListOf<TagItem>()
+            setup.ifvg?.let { leg ->
+                tags += TagItem(yOf(leg.entry), "IFVG", OsflFg)
+                tags += TagItem(yOf(leg.sl), "STOP", OsflShort)
+                tags += TagItem(yOf(leg.tp), "2R IFVG", OsflLong)
+            }
+            setup.breaker?.let { leg ->
+                tags += TagItem(yOf(leg.entry), "BRK", OsflFg)
+                if (setup.ifvg == null) tags += TagItem(yOf(leg.sl), "STOP", OsflShort)
+                tags += TagItem(yOf(leg.tp), "2R BRK", OsflLong)
+            }
+            tags.sortBy { it.y }
+            var lastY = -999f
+            labelPaint.textAlign = Paint.Align.LEFT
+            for (tag in tags) {
+                var ty = tag.y
+                if (ty < lastY + labelTextPx * 1.35f) {
+                    ty = lastY + labelTextPx * 1.35f
+                }
+                lastY = ty
+                if (ty < plotY || ty > plotY + plotH) continue
+                labelPaint.color = tag.color.toArgb()
+                drawContext.canvas.nativeCanvas.drawText(tag.text, plotX + plotW + 8f, ty + 4f, labelPaint)
+            }
+        }
+
+        // Last close badge
+        val lastBar = candles.last()
+        val ly = yOf(lastBar.c)
+        if (ly in plotY..(plotY + plotH)) {
+            val badgeColor = if (lastBar.c >= lastBar.o) OsflLong else OsflShort
+            drawRect(
+                color = badgeColor,
+                topLeft = Offset(plotX + plotW, ly - 12f),
+                size = Size(padRightPx - 2f, 24f),
+            )
+            labelPaint.color = OsflBg.toArgb()
+            drawContext.canvas.nativeCanvas.drawText(
+                OsflEngine.fmtPx(lastBar.c, setup.dp),
+                plotX + plotW + 6f,
+                ly + 5f,
+                labelPaint,
+            )
+        }
+
+        // Top OHLC readout bar
+        val inspectedIndex = crosshair?.index ?: min(candles.lastIndex, max(a, setup.sweepIndex))
+        val bar = candles[inspectedIndex]
+        val nyBar = OsflEngine.fmtNY(bar.t)
+        val ohlcText = "${nyBar.text}   O ${OsflEngine.fmtPx(bar.o, setup.dp)}  H ${OsflEngine.fmtPx(bar.h, setup.dp)}  L ${OsflEngine.fmtPx(bar.l, setup.dp)}  C ${OsflEngine.fmtPx(bar.c, setup.dp)}"
+        ohlcPaint.color = (if (bar.c >= bar.o) OsflLong else OsflShort).toArgb()
+        drawContext.canvas.nativeCanvas.drawText(ohlcText, plotX, ohlcTextPx + 4f, ohlcPaint)
+
+        // Active crosshair lines
+        crosshair?.let { ch ->
+            val cx = xOf(ch.index)
+            val cy = yOf(ch.price).coerceIn(plotY, plotY + plotH)
+            val chDash = PathEffect.dashPathEffect(floatArrayOf(4f, 6f))
+            drawLine(OsflFg.copy(alpha = 0.4f), Offset(cx, plotY), Offset(cx, plotY + plotH), 1.2f, pathEffect = chDash)
+            drawLine(OsflFg.copy(alpha = 0.4f), Offset(plotX, cy), Offset(plotX + plotW, cy), 1.2f, pathEffect = chDash)
+        }
+
+        // Model map watermark
+        if (setup.isSample) {
+            drawContext.canvas.nativeCanvas.drawText(
+                "Model map",
+                plotX + 12f,
+                plotY + plotH - 14f,
+                watermarkPaint,
+            )
+        }
+    }
+}
+
+private fun DrawScope.drawHorizontalLine(
+    y: Float,
+    plotX: Float,
+    plotW: Float,
+    color: Color,
+    effect: PathEffect,
+) {
+    drawLine(
+        color = color,
+        start = Offset(plotX, y),
+        end = Offset(plotX + plotW, y),
+        strokeWidth = 1.6f,
+        pathEffect = effect,
+    )
+}
