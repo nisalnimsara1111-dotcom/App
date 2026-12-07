@@ -167,9 +167,9 @@ fun ScannerScreen(
                 item(key = "no_setups_banner") {
                     OsflErrorBanner(
                         message = if (state.settings.macroOnly) {
-                            "No stop-hunt inside a New York macro on the selected timeframes. Switch to Any time, stack 5m, or retry later."
+                            "No entry-now valid-zone signals inside a New York macro (expired & >0.5R setups excluded). Switch to Any time or retry later."
                         } else {
-                            "No stop-hunt setups found on the selected timeframes. Stack 5m or retry later."
+                            "No entry-now valid-zone signals right now (expired & >0.5R setups excluded). Stack 5m or retry later."
                         },
                         onRetry = viewModel::onScanOrStopClick,
                     )
@@ -197,9 +197,9 @@ fun ScannerScreen(
                     ) {
                         Text(
                             text = if (state.scanProgress.isScanning) {
-                                "Scanning USD-M perpetuals…"
+                                "Scanning USD-M perpetuals for entry-now valid zones…"
                             } else {
-                                "No setups match the current filter."
+                                "No entry-now valid-zone setups match the current filter."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = OsflTheme.colors.muted,
@@ -450,19 +450,24 @@ private fun ControlsSection(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
-            ControlGroup(label = "BOOK", modifier = Modifier.weight(1f)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OsflSegChip(
-                        label = "Active",
-                        selected = state.settings.bookFilter == "actionable",
-                        onClick = { onSelectBook("actionable") },
-                        modifier = Modifier.testTag("book_active"),
-                    )
-                    OsflSegChip(
-                        label = "Recent",
-                        selected = state.settings.bookFilter == "recent",
-                        onClick = { onSelectBook("recent") },
-                        modifier = Modifier.testTag("book_recent"),
+            ControlGroup(label = "SIGNAL SCOPE", modifier = Modifier.weight(1f)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .background(OsflTheme.colors.longDim, RoundedCornerShape(2.dp))
+                        .border(1.dp, OsflTheme.colors.longAccent, RoundedCornerShape(2.dp))
+                        .padding(horizontal = 10.dp)
+                        .testTag("entry_now_scope_badge"),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = "Entry Now · 0–2c · <0.5R",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OsflTheme.colors.longAccent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -592,7 +597,7 @@ private fun BookHeaderBar(
             text = if (showingSample) {
                 "Showing the model map until a live scan returns"
             } else {
-                "$shownCount shown · $totalCount found · $activeCount active"
+                "$shownCount shown · $activeCount entry now (expired excluded)"
             },
             style = MaterialTheme.typography.bodySmall,
             color = OsflTheme.colors.muted,
@@ -705,13 +710,29 @@ private fun SetupBookRow(
                 )
             }
 
+            if (!setup.isSample && setup.inValidZone) {
+                val ageText = setup.candlesSinceEntry?.let { "${it}c" } ?: "0c"
+                val progText = setup.progressR?.let {
+                    String.format(java.util.Locale.US, "%.2fR", kotlin.math.max(0.0, it))
+                } ?: "Valid"
+                Text(
+                    text = "ENTRY NOW · $ageText · $progText",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = OsflTheme.colors.longAccent,
+                    modifier = Modifier
+                        .background(OsflTheme.colors.longDim, RoundedCornerShape(2.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                )
+            }
+
             Spacer(modifier = Modifier.weight(1f))
 
             Text(
-                text = setup.status.display,
+                text = if (!setup.isSample && setup.inValidZone) "Valid Zone" else setup.status.display,
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.SemiBold,
-                color = statusColor,
+                color = if (!setup.isSample && setup.inValidZone) OsflTheme.colors.longAccent else statusColor,
             )
         }
 

@@ -371,6 +371,19 @@ private fun SetupChecklistRail(
                 "No BTC/ETH divergence on this print"
             },
         ),
+        CheckRow(
+            ok = setup.isSample || setup.inValidZone,
+            name = "Entry Now · Valid Zone",
+            detail = if (setup.isSample) {
+                "Illustrative model tape (live scan enforces 0–2c & <0.5R)"
+            } else {
+                val ageStr = setup.candlesSinceEntry?.let { "${it} candle(s) since entry" } ?: "Fresh entry"
+                val progStr = setup.progressR?.let {
+                    String.format(Locale.US, "%.2fR move (<0.50R)", kotlin.math.max(0.0, it))
+                } ?: "Valid zone"
+                "$ageStr · $progStr"
+            },
+        ),
     )
 
     Column(

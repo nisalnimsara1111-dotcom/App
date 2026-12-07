@@ -1,113 +1,100 @@
-# Live Charts & API Key IP-Block Diagnostics
+# Entry-Now Valid-Zone Scanner Filtering
 
-Adds real-time updating candlestick charts (showing the live forming candle, trade entry, stop loss, 2R target, and live price badge) across **Paper Mode**, **Live Mode**, and **Setup Detail**, alongside an actionable Binance API-key IP-blocked diagnostic banner displaying the device's current outbound public IP.
+Restrict the market scanner, background alerts, and auto-execution feed to fresh **Entry Now** setups confirmed within the last 1–2 candles whose live price remains inside or near the valid entry zone under 0.5R progress, excluding all expired, chased, or completed signals during every scan.
 
----
+## User Review & Critical Decisions
 
-### User Review & Critical Decisions
+> [!IMPORTANT]
+> The following behavior reflects your confirmed choices and defines the exact scanning and filtering thresholds.
 
-> [!IMPORTANT] All three product choices were confirmed during Phase 1 clarification and are locked into this design.
-
-- **Confirmed Decision 1 (Live Chart Placement)**: Display a live-updating candlestick chart in **both** an expandable chart drawer inside each **Trades** card (Paper & Live) and inside **Setup Detail** when opened from Scanner or Trades.
-- **Confirmed Decision 2 (Live Feed Transport)**: Stream real-time candle and price ticks from the **Binance USD-M Futures WebSocket** (`@kline_<tf>`) with an automatic **3-second REST klines fallback** if the WebSocket fails or disconnects.
-- **Confirmed Decision 3 (IP-Blocked Error UX)**: Surface Binance `-2015` / IP-whitelist and `451`/`403` errors as a dedicated **actionable IP-block banner** on both **Trades** and **Settings**, automatically looking up and displaying the device's **current public IP** with copy and step-by-step fix instructions.
-
----
-
-### 1. Overview & Core Concept
-
-- **What It Does**:
-  - Turns static post-scan charts into live market monitors during active Paper and Live trading: the rightmost forming candle updates tick-by-tick (`open`, `high`, `low`, `close`, `quoteVolume`) as Binance WebSocket messages arrive, and overlays the trade's actual fill price, Stop Loss, and 2R Target directly on the chart.
-  - When Binance rejects API keys due to an IP whitelist mismatch, missing Futures permission, or regional restriction, replaces cryptic raw JSON errors with a high-contrast diagnostic banner showing the device's live outbound IPv4 address so the user can whitelist it immediately in Binance API Management.
-- **Target Audience / Persona**: Traders running OSFL Scanner in Paper or Live mode on Android mobile/Wi-Fi networks where carrier or router IPs change frequently.
-- **Key Value**: Traders visually verify live price action around their active Short entries (`$0.50` margin, max `2` concurrent) without leaving the app, and diagnose Binance IP-lock errors in seconds.
+- **Confirmed Decision 1 — Entry Freshness Window**: A live setup only qualifies as **Entry Now** if its active entry (IFVG inversion or Breaker break) confirmed within the **last 1 to 2 candles** relative to the latest candle on that timeframe.
+- **Confirmed Decision 2 — Valid Zone & Price Condition**: Live price must still be favorable against the stop and target, remain near or inside the IFVG/Breaker entry zone, and have progressed **less than 0.5R** toward the target (no chased breakouts).
+- **Confirmed Decision 3 — Expired & Completed Signal Handling**: All expired, aged (`> 2` candles), extended (`>= 0.5R`), stopped-out, or already-targeted setups are **excluded during the scan itself** rather than stored or surfaced in a Recent history list.
 
 ---
 
-### 2. User Experience & Visual Design
+## 1. Overview & Core Concept
+
+- **What It Does**: Updates the OSFL signal engine, scan repository, and Scanner UI so every manual or background scan returns strictly actionable, in-zone **Entry Now** opportunities instead of historical or stale setups.
+- **Target Audience / Persona**: Active USD-M Futures traders running live or paper execution who only want immediate, non-chased entries inside fresh IFVG/Breaker zones.
+- **Key Value**: Eliminates false noise in the Scanner book, prevents alerts on hours-old signals, and guarantees Paper/Live auto-execution only evaluates setups that are genuinely tradable right now.
+
+---
+
+## 2. User Experience & Visual Design
 
 - **Key User Flows**:
-  1. **Expandable Live Chart in Trades (Paper & Live)**:
-     - Each open position card (and closed trade history card) includes a compact **Chart** toggle chip (`Expand / Collapse`) alongside **Close Market**.
-     - Expanding smoothly reveals an embedded `260.dp` live candlestick chart seeded with recent candles and streamed live via WebSocket (`LIVE · WS` green dot or `REST · 3s` amber indicator).
-     - The chart plots dashed horizontal `ENTRY`, `STOP`, `2R TP`, and live mark/last price lines, plus a **"Full Chart"** shortcut to jump into `SetupDetailScreen`.
-     - Expanding a new card automatically collapses any previously open inline chart so only one WebSocket stream runs at a time, keeping battery and data usage low.
-  2. **Live Setup Detail Chart**:
-     - Opening any setup or tapping a trade card opens `SetupDetailScreen`, which now preserves the user's zoom/pan viewport while smoothly updating the live forming candle (`closed = false`) and appending newly closed bars without resetting the camera.
-     - If an active Paper or Live trade exists for that setup, `SetupDetailScreen` displays a compact live trade status pill (`OPEN · +$0.14` / `LIVE @ ...`) and overlays the actual fill entry alongside the model levels.
-  3. **Actionable API-Key IP-Blocked Banner**:
-     - Triggered automatically whenever Binance returns error code `-2015` (*"Invalid API-key, IP, or permissions for action"*), `-2014`/`-1022` key/signature errors, or HTTP `451`/`403` region blocks during key verification, balance sync, or order placement.
-     - Displays a high-contrast `#2A1513` / `#E24B3B` diagnostic card at the top of **Trades** and inside **Settings -> Binance API Keys** with:
-       - Clear cause title (*"Binance Blocked This IP / API Key (-2015)"* or *"Region Restricted (HTTP 451)"*).
-       - Live detected **Device Public IP** (`Your IP: x.x.x.x`) with a **Copy IP** button and **Re-check** button.
-       - Concise 3-step remediation checklist (add public IP to Binance API Management whitelist, confirm **Enable Futures** is checked, verify Mainnet vs. Futures Testnet toggle matches the key).
-
+  1. **Scan Launch**: User taps **Scan Binance** (or background monitor wakes on macro/interval). The 5-worker scan pipeline evaluates all qualifying USDT-M perpetuals across selected timeframes.
+  2. **Entry-Now Screening**: As each market completes, only setups with an entry confirmed within 0–2 candles, `ACTIVE` status, and live price near the entry zone (`< 0.5R` progress) enter the live match count and Scanner book.
+  3. **Live Setup Book**: Matching rows display an explicit **Entry Now** freshness pill (e.g., `0–2c · 0.18R` and `Valid Zone`) alongside direction, grade, Entry, Stop, 2R, Liq SL, and Liq TP metrics.
+  4. **Zero-Match Feedback**: When all markets lack a fresh in-zone entry, the Scanner displays a clear dark-surface empty card explaining that expired/extended prints were filtered out and no Entry-Now zones are active yet.
 - **Visual Identity & Theme**:
-  - Preserves the established dark editorial palette (`#12140F` background, `#191C15` surface, `#292E23` hairline borders, `#F2F0E8` primary ink, `#2F9D62` long/live green, `#E24B3B` short/alert red) and `IBM Plex Sans` + `IBM Plex Serif` typography.
-  - Feed status pills (`WS LIVE` in `#2F9D62`, `REST 3s` in `#F2F0E8`, `CONNECTING` in `#9BA092`) follow the existing `MacroLivePill` dot-and-label style.
-  - Interactive touch targets respect `48.dp` minimum size, Material ripples, and `WindowInsets.safeDrawing` / `navigationBars` edge-to-edge padding.
+  - *Aesthetic Direction*: Preserves the existing high-contrast dark editorial trading terminal aesthetic with crisp `1.dp` hairline dividers and dense numeric readability.
+  - *Color Palette & Mood*: Deep charcoal/black canvas (`OsflTheme.colors.bg` / `surface`), emerald green (`longAccent`) for valid-zone/long indicators, coral red (`shortAccent`) for short highlights and stops, and muted slate (`muted`/`faint`) for secondary metrics.
+  - *Typography & Hierarchy*: Display serif masthead title paired with clean tabular sans-serif numeric metrics and uppercase micro-labels (`ENTRY NOW`, `VALID ZONE`).
+  - *Component Styling & Layout*: Existing segmented controls with `minimumInteractiveComponentSize()` (`48.dp`), `FlowRow` price readouts, and full-width hairline-bordered cards without visual clutter.
+- **Interactive Feedback & Motion**:
+  - Live pipeline counter (`liveMatchedCount`) updates smoothly in real time showing only valid Entry-Now matches rather than inflating with expired historical trades.
 
 ---
 
-### 3. Key Product Decisions & Trade-Offs
+## 3. Key Product Decisions & Trade-Offs
 
-- **Decision 1: Single Active Live Kline Stream**
-  - *Chosen Approach*: Stream one active `(symbol, tf, useTestnet)` WebSocket kline subscription at a time for the currently expanded Trade card or open Setup Detail view, automatically closing when collapsed or navigating away.
-  - *Why*: Eliminates background socket churn, avoids battery drain, and cleanly stays within `SetupDetail` and `Trades` lifecycles.
-  - *Alternatives Considered*: Multiplexing all open symbols in a combined stream even when charts are collapsed — unnecessary complexity since max concurrent trades is `2` and collapsed cards only need 5s price ticker updates.
-
-- **Decision 2: Seamless WebSocket-to-REST Fallback**
-  - *Chosen Approach*: Fetch an initial 120–250 bar REST snapshot (`/fapi/v1/klines` including the unclosed bar) so the chart paints immediately, then attach the OkHttp WebSocket (`wss://fstream.binance.com/ws/<symbol>@kline_<tf>` or `wss://fstream.binancefuture.com/ws/...` for Testnet). If the socket fails or goes silent for >8s, seamlessly switch to a 3-second REST poll while retrying the socket with backoff.
-  - *Why*: Ensures charts work even on restrictive corporate/mobile networks or VPNs that throttle WebSockets while delivering sub-second updates when sockets succeed.
-
-- **Decision 3: Typed API Error Classification + Lazy Public IP Lookup**
-  - *Chosen Approach*: Map Binance JSON error codes (`-2015`, `-2014`, `-1022`, `451`, `403`) into a structured `BinanceApiException.ApiKeyIpOrPermissionError` carrying raw code/message, and fetch the device's public IP from `https://api.ipify.org` only when such an error occurs (cached briefly in memory).
-  - *Why*: Avoids extra network calls during normal operation while giving the user their exact egress IP (which frequently differs from Wi-Fi local IPs and rotates on mobile carrier/VPN connections) right when Binance asks for an IP whitelist.
+- **Decision 1 — Engine-Level Filtering vs. UI-Only Filtering**
+  - *Chosen Approach*: Enforce freshness (`<= 2` candles since entry) and `< 0.5R` zone validity inside the core setup detector when running live scans (`entryNowOnly = true`), keeping a bypass flag only for the illustrative Sample Model Map.
+  - *Why*: Filtering during detection prevents stale setups from reaching local storage, firing push notifications, or triggering Paper/Live orders, while keeping the illustrative model map intact for onboarding/empty-launch charts.
+  - *Alternatives Considered*: Filtering only in the Scanner screen ViewModel would still allow expired setups into notifications and database cache.
+- **Decision 2 — Removing Expired History from Scanner Book**
+  - *Chosen Approach*: Replace the `Active / Recent` split with a streamlined **Entry Now** scope (persisting only valid Entry-Now setups after each scan), while closed/historical executed trades remain accessible in the **Trades** tab.
+  - *Why*: Directly satisfies excluding expired signals during scan without losing execution history for actual Paper/Live trades.
+  - *Alternatives Considered*: Retaining a `Recent` toggle with empty results once expired setups are excluded at scan time.
+- **Decision 3 — Risk Baseline for 0.5R Progress Check**
+  - *Chosen Approach*: Measure `progressR` against the active stop-to-entry risk distance using the current candle close (`candles.last().c`), rejecting any signal at or beyond `0.5R` toward target or already invalid beyond stop.
+  - *Why*: Ensures a uniform, objective cutoff whether the signal trades off IFVG, Breaker, or Previous Liquidity SL/TP.
 
 ---
 
-### 4. Technical Architecture & Data Strategy
+## 4. Technical Architecture & Data Strategy
 
 - **Architecture & Component Diagram**:
 
-```text
-┌────────────────────────────────────────────────────────────────────┐
-│                        UI Layer (Jetpack Compose)                  │
-│  ┌──────────────────────────┐    ┌──────────────────────────────┐  │
-│  │       TradesScreen       │    │      SetupDetailScreen       │  │
-│  │ • Expandable Trade Chart │    │ • Live Candles + Trade Overlay│ │
-│  │ • IP-Block Action Banner │    │ • Preserved Zoom/Pan Camera  │  │
-│  └────────────┬─────────────┘    └──────────────┬───────────────┘  │
-│               │                                 │                  │
-│  ┌────────────▼─────────────┐    ┌──────────────▼───────────────┐  │
-│  │      TradesViewModel     │    │     SetupDetailViewModel     │  │
-│  │ + SettingsViewModel      │    │   (liveCandleStream + trade) │  │
-│  └────────────┬─────────────┘    └──────────────┬───────────────┘  │
-└───────────────┼─────────────────────────────────┼──────────────────┘
-                │                                 │
-┌───────────────▼─────────────────────────────────▼──────────────────┐
-│                     Domain & Data Services                         │
-│  ┌──────────────────────────┐    ┌──────────────────────────────┐  │
-│  │   LiveCandleRepository   │    │         TradeManager         │  │
-│  │ • REST seed + 3s fallback│    │ • Structured ApiErrorState   │  │
-│  │ • OkHttp WS @kline_<tf>  │    │ • Paper/Live trade status    │  │
-│  └────────────┬─────────────┘    └──────────────┬───────────────┘  │
-│               │                                 │                  │
-│  ┌────────────▼─────────────┐    ┌──────────────▼───────────────┐  │
-│  │   BinanceFuturesClient   │    │     BinanceSignedClient      │  │
-│  │ • fetchKlines(closed/all)│    │ • Classify -2015 / 451 / 403 │  │
-│  │ • Kline WebSocket listener│   │ • PublicIpResolver (ipify)   │  │
-│  └──────────────────────────┘    └──────────────────────────────┘  │
-└────────────────────────────────────────────────────────────────────┘
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                        Binance USD-M Futures                         │
+│             Closed + Live Forming Klines & Ticker Prices             │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │
+                                   ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                       OSFL Signal Engine                             │
+│  1. Sweep + PD Array + IFVG/Breaker Detection                        │
+│  2. Entry-Now Gate (when entryNowOnly = true):                       │
+│     • Status must be ACTIVE (never TARGET or STOPPED)                │
+│     • Entry candle age: 0..2 bars from latest candle                 │
+│     • Live price valid against SL & < 0.5R progress toward TP        │
+│     • Live price inside or retesting IFVG / Breaker / entry zone     │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │ Valid Entry-Now Setups Only
+                                   ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                       Scan Repository & Cache                        │
+│  • Stores only Entry-Now valid setups (clears prior expired rows)    │
+│  • Emits accurate liveMatchedCount to Scan Pipeline UI               │
+│  • Forwards only Entry-Now setups to Alerts & Paper/Live Trader      │
+└───────────────────────────┬──────────────────────┬───────────────────┘
+                            │                      │
+                            ▼                      ▼
+┌──────────────────────────────────┐  ┌────────────────────────────────┐
+│          Scanner Screen          │  │     Alerts & Auto-Trading      │
+│  • "Entry Now · Valid Zone" bar  │  │  • Notifies on fresh zones     │
+│  • Freshness & R-progress pill   │  │  • Executes Paper/Live entries │
+└──────────────────────────────────┘  └────────────────────────────────┘
 ```
 
 - **Data Model & State**:
-  - **Live Chart Feed State**: Holds `candles: List<Candle>` (with live updating last candle), `feedSource: LiveFeedSource` (`CONNECTING`, `WEBSOCKET`, `REST_FALLBACK`, `ERROR`), and `lastTickPrice: Double?`.
-  - **Candle Camera Preservation**: Update `CandlestickChart` so live candle ticks updating the final bar (`candles.lastIndex`) or appending 1 new bar do **not** wipe out the user's current `viewStart` / `viewCount` zoom and pan state; only reset camera when `setup.id` changes or the user double-taps.
-  - **Active Trade Chart Overlay**: Optional `TradeChartOverlay(entryPrice, slPrice, tpPrice, livePrice, isShort)` parameter on `CandlestickChart` so expanded Paper/Live Trade cards render the exact fill price, stop, and 2R target even when viewing an older or sample-free trade record directly from Room.
-  - **Structured API Error State (`TradingApiError`)**: Captures `kind` (`IP_OR_PERMISSION_BLOCKED`, `RESTRICTED_REGION`, `INVALID_CREDENTIALS`, `NETWORK`, `OTHER`), `binanceCode`, `rawMessage`, `detectedPublicIp`, and `isFetchingIp` inside `TradingRuntimeStatus`, shared across both `TradesViewModel` and `SettingsViewModel`.
-
+  - Extend the setup model with optional, backward-compatible zone telemetry fields (`candlesSinceEntry`, `progressR`, `inValidZone`) so cards can show exact age (e.g., `0c`, `1c`, `2c`) and R-progress (`0.12R`).
+  - Extend scan options with `entryNowOnly` (defaulting to `true` for live market scans and `false` only for the static illustrative sample chart).
 - **Interactive Component & State Mapping**:
-  - **Trades Card Chart Toggle**: Tapping `Chart` sets `expandedTradeId` in `TradesViewModel`, starting a `flatMapLatest` live candle stream for that trade's `(symbol, tf, testnet)` and feeding updates into the card's embedded `CandlestickChart` (with `TradeChartOverlay`) plus feeding the latest close into unrealized PnL display; tapping again collapses and cancels the stream.
-  - **Setup Detail Live Feed**: `SetupDetailViewModel` merges cached Room candles with a live `LiveCandleRepository.streamCandles(...)` flow whenever `setup != null && !setup.isSample`, plus observes any matching trade from `TradeManager.allTradesFlow` to display live trade PnL and entry line.
-  - **IP-Block Diagnostic Banner**: When `BinanceSignedClient` catches Binance `-2015` (or `451`/`403`), `TradeManager` populates `TradingRuntimeStatus.apiError` and triggers a non-blocking lookup on `https://api.ipify.org`. Users can tap **Copy IP** (copies via `LocalClipboardManager`), **Settings / Keys** to adjust Testnet or keys, or **Retry** to re-verify immediately.
+  - **Scan Trigger / Stop Button**: Starts a fresh scan that replaces any old cached setups exclusively with newly validated Entry-Now setups.
+  - **Scanner Book Bar & Filter Chips**: Reflects `Entry Now` counts (`X entry now`) and continues supporting Side (`All`/`Long`/`Short`), Grade (`All`/`A+`/`A`), Timeframe, Macro/Weekdays, and Symbol search filters over the Entry-Now set.
+  - **Setup Cards**: Clicking any Entry-Now setup opens the full interactive candlestick chart and checklist to inspect the active zone or place a manual Paper/Live order.

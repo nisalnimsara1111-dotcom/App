@@ -1,6 +1,6 @@
 {
-  "summary": "Implementation plan for real-time Binance WebSocket + REST fallback candlestick charts across Paper/Live Trades and Setup Detail, plus an actionable API-key IP-blocked diagnostic banner displaying the device's current public IP and remediation steps.",
-  "updatedAt": "2026-12-06T17:51:12.243852274Z",
+  "summary": "Implementation plan for filtering the OSFL scanner to Entry Now valid-zone signals (entry within 1-2 candles, live price near entry zone under 0.5R progress, excluding all expired/completed/stale setups).",
+  "updatedAt": "2026-12-07T05:21:16.425054343Z",
   "requestFeedback": true,
   "userFacing": true
 }

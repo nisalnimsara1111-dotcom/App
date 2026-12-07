@@ -119,6 +119,9 @@ data class TradeSetup(
     val liqSlIndex: Int? = null,
     val liqTp: Double? = null,
     val liqTpIndex: Int? = null,
+    val candlesSinceEntry: Int? = null,
+    val progressR: Double? = null,
+    val inValidZone: Boolean = false,
 ) {
     fun effectiveSl(usePrevLiquidity: Boolean): Double =
         if (usePrevLiquidity) (liqSl ?: sl) else sl
@@ -155,4 +158,7 @@ sealed interface MacroStatus {
 data class FindSetupsOptions(
     val weekdaysOnly: Boolean = true,
     val macroOnly: Boolean = true,
+    val entryNowOnly: Boolean = false,
+    val maxEntryAgeCandles: Int = 2,
+    val maxProgressR: Double = 0.5,
 )

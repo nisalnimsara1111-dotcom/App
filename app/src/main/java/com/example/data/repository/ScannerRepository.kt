@@ -337,6 +337,7 @@ class ScannerRepository @Inject constructor(
                                     opt = FindSetupsOptions(
                                         weekdaysOnly = settings.weekdaysOnly,
                                         macroOnly = settings.macroOnly,
+                                        entryNowOnly = true,
                                     ),
                                     symbol = sym.symbol,
                                     vol = sym.vol,
@@ -385,7 +386,8 @@ class ScannerRepository @Inject constructor(
                     )
                 }
 
-                val sorted = OsflEngine.sortSetups(collected.toList())
+                val validEntryNow = collected.filter { it.status == SetupStatus.ACTIVE && it.inValidZone }
+                val sorted = OsflEngine.sortSetups(validEntryNow)
                 val nowMs = System.currentTimeMillis()
                 osflDao.replaceStoredSetups(
                     sorted.map { setup ->
@@ -409,7 +411,7 @@ class ScannerRepository @Inject constructor(
 
                 val openedTrades = tradeManager.processDiscoveredSetups(sorted)
 
-                val activeCount = sorted.count { it.status == SetupStatus.ACTIVE }
+                val activeCount = sorted.size
                 val elapsed = (System.currentTimeMillis() - scanStartMs).coerceAtLeast(1L)
                 _scanState.update {
                     it.copy(
@@ -424,9 +426,9 @@ class ScannerRepository @Inject constructor(
                         noteText = note,
                         lastScanEpochMs = nowMs,
                         statusText = if (activeCount > 0) {
-                            "$activeCount active setups across ${capped.size} markets. $note"
+                            "$activeCount entry-now valid-zone setups across ${capped.size} markets. $note"
                         } else {
-                            "No active prints. ${sorted.size} recent resolved. $note"
+                            "No entry-now valid-zone signals right now (expired & >0.5R excluded). $note"
                         },
                         errorKind = if (sorted.isEmpty()) ScanErrorKind.NO_SETUPS else null,
                     )

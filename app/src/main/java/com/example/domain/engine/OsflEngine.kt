@@ -488,11 +488,35 @@ object OsflEngine {
                 "target" in states -> SetupStatus.TARGET
                 else -> SetupStatus.STOPPED
             }
+            if (opt.entryNowOnly && status != SetupStatus.ACTIVE) return
+
             val macro = macros.firstOrNull { it.primary } ?: macros[0]
-            val primaryEntry = ifvg?.entry ?: breaker!!.entry
-            val primarySl = ifvg?.sl ?: breaker!!.sl
-            val primaryTp = ifvg?.tp ?: breaker!!.tp
-            val primaryEntryIdx = ifvg?.entryIndex ?: breaker!!.entryIndex
+            val lastIdx = candles.lastIndex
+            val livePrice = candles[lastIdx].c
+
+            // Choose the freshest active leg when evaluating Entry Now, or fallback to primary leg
+            val activeIfvg = ifvg?.takeIf { it.status == "active" }
+            val activeBreaker = breaker?.takeIf { it.status == "active" }
+            val useBreakerAsPrimary = when {
+                opt.entryNowOnly && activeBreaker != null && activeIfvg == null -> true
+                opt.entryNowOnly && activeBreaker != null && activeIfvg != null ->
+                    activeBreaker.entryIndex > activeIfvg.entryIndex
+                else -> ifvg == null
+            }
+
+            val primaryEntry = if (useBreakerAsPrimary) breaker!!.entry else ifvg!!.entry
+            val primarySl = if (useBreakerAsPrimary) breaker!!.sl else ifvg!!.sl
+            val primaryTp = if (useBreakerAsPrimary) breaker!!.tp else ifvg!!.tp
+            val primaryEntryIdx = if (useBreakerAsPrimary) breaker!!.entryIndex else ifvg!!.entryIndex
+
+            val candlesSinceEntry = (lastIdx - primaryEntryIdx).coerceAtLeast(0)
+            val risk = abs(primarySl - primaryEntry)
+            val progressR = if (risk > 0.0) {
+                if (short) (primaryEntry - livePrice) / risk else (livePrice - primaryEntry) / risk
+            } else {
+                Double.POSITIVE_INFINITY
+            }
+
             val liqSlPivot = resolvePreviousLiquiditySl(
                 side = side,
                 pivots = piv,
@@ -512,6 +536,28 @@ object OsflEngine {
                 atrVal = atrVal,
                 rangeFrom = rangeFrom,
             )
+
+            val notStopped = if (short) {
+                livePrice < primarySl && livePrice < liqSlPivot.price
+            } else {
+                livePrice > primarySl && livePrice > liqSlPivot.price
+            }
+            val notTargeted = if (short) {
+                livePrice > primaryTp && livePrice > liqTpPivot.price
+            } else {
+                livePrice < primaryTp && livePrice < liqTpPivot.price
+            }
+            val inIfvgZone = ifvg != null && livePrice in min(ifvg.low, ifvg.high)..max(ifvg.low, ifvg.high)
+            val inBreakerZone = breaker != null && livePrice in min(breaker.zoneLow, breaker.zoneHigh)..max(breaker.zoneLow, breaker.zoneHigh)
+            val nearEntryRetest = notStopped && notTargeted && progressR < opt.maxProgressR
+            val isEntryNowValid = status == SetupStatus.ACTIVE &&
+                candlesSinceEntry in 0..opt.maxEntryAgeCandles &&
+                (inIfvgZone || inBreakerZone || nearEntryRetest) &&
+                notStopped &&
+                notTargeted &&
+                progressR < opt.maxProgressR
+
+            if (opt.entryNowOnly && !isEntryNowValid) return
 
             val id = if (isSample) "sample" else setupId(symbol, tf, side, bar.t)
             setups.add(
@@ -546,6 +592,9 @@ object OsflEngine {
                     liqSlIndex = liqSlPivot.i,
                     liqTp = liqTpPivot.price,
                     liqTpIndex = liqTpPivot.i,
+                    candlesSinceEntry = candlesSinceEntry,
+                    progressR = progressR,
+                    inValidZone = isEntryNowValid,
                 ),
             )
         }
@@ -656,11 +705,13 @@ object OsflEngine {
     fun sortSetups(rows: List<TradeSetup>): List<TradeSetup> {
         fun score(s: TradeSetup): Int =
             (if (s.status == SetupStatus.ACTIVE) 40 else 0) +
+                (if (s.inValidZone) 24 else 0) +
                 (if (s.grade == SetupGrade.A_PLUS) 20 else 0) +
                 (if (s.smt) 8 else 0) +
                 (if (s.macro.primary) 4 else 0)
         return rows.sortedWith(
             compareByDescending<TradeSetup> { score(it) }
+                .thenBy { it.candlesSinceEntry ?: Int.MAX_VALUE }
                 .thenByDescending { it.sweepTime },
         )
     }

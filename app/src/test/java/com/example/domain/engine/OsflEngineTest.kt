@@ -182,4 +182,58 @@ class OsflEngineTest {
         assertEquals(30, longTp.i)
         assertEquals(109.5, longTp.price, 1e-6)
     }
+
+    @Test
+    fun `entryNowOnly excludes aged, expired, and over-0_5R setups while keeping fresh valid-zone setups`() {
+        val fullCandles = OsflEngine.buildModelMap()
+        // At full 62 bars, entry was ~7 candles ago and price already ran near 2R -> must be excluded
+        val expiredOrAged = OsflEngine.findSetups(
+            candles = fullCandles,
+            tf = "15m",
+            refCandles = null,
+            opt = FindSetupsOptions(weekdaysOnly = true, macroOnly = true, entryNowOnly = true),
+            symbol = "TESTUSDT",
+            vol = 10_000_000.0,
+            dp = 2,
+            isSample = false,
+        )
+        assertTrue(expiredOrAged.isEmpty())
+
+        // Slice at bar 52 (53 candles): sweep at 50 confirms IFVG immediately, entry at bar 51 (candlesSinceEntry == 1)
+        // Entry = 121.1, SL = 127.0 (risk = 5.9), liqTp = 114.0, 0.5R level = 118.15
+        val freshWindow = fullCandles.take(53).toMutableList()
+        val lastBar = freshWindow.last()
+        freshWindow[freshWindow.lastIndex] = lastBar.copy(c = 119.8, l = 119.4, h = 120.5, closed = false)
+
+        val validNow = OsflEngine.findSetups(
+            candles = freshWindow,
+            tf = "15m",
+            refCandles = null,
+            opt = FindSetupsOptions(weekdaysOnly = true, macroOnly = true, entryNowOnly = true),
+            symbol = "TESTUSDT",
+            vol = 10_000_000.0,
+            dp = 2,
+            isSample = false,
+        )
+        assertEquals(1, validNow.size)
+        val s = validNow.single()
+        assertTrue(s.inValidZone)
+        assertEquals(1, s.candlesSinceEntry)
+        assertTrue((s.progressR ?: 1.0) < 0.5)
+
+        // Move live price beyond 0.5R progress (e.g. 117.5 < 118.15) -> must be excluded
+        val extendedWindow = freshWindow.toMutableList()
+        extendedWindow[extendedWindow.lastIndex] = lastBar.copy(c = 117.5, l = 117.2, h = 120.5, closed = false)
+        val extendedRejected = OsflEngine.findSetups(
+            candles = extendedWindow,
+            tf = "15m",
+            refCandles = null,
+            opt = FindSetupsOptions(weekdaysOnly = true, macroOnly = true, entryNowOnly = true),
+            symbol = "TESTUSDT",
+            vol = 10_000_000.0,
+            dp = 2,
+            isSample = false,
+        )
+        assertTrue(extendedRejected.isEmpty())
+    }
 }

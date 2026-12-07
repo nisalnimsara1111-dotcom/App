@@ -91,21 +91,20 @@ class ScannerViewModel @Inject constructor(
         }
 
         val q = query.trim().uppercase()
-        val filteredLive = storedRows.filter { s ->
+        val entryNowStored = storedRows.filter { it.status == SetupStatus.ACTIVE && it.inValidZone }
+        val filteredLive = entryNowStored.filter { s ->
             if (settings.macroOnly && s.macro.off) return@filter false
             if (settings.sideFilter != "all" && s.side.wire != settings.sideFilter) return@filter false
             if (settings.gradeFilter != "all" && s.grade.wire != settings.gradeFilter) return@filter false
-            if (settings.bookFilter == "actionable" && s.status != SetupStatus.ACTIVE) return@filter false
             if (q.isNotEmpty() && !s.symbol.contains(q)) return@filter false
             true
         }
 
         val sample = sampleSetupPair.first
         val sampleAllowed = !scanProgress.isScanning &&
-            storedRows.isEmpty() &&
+            entryNowStored.isEmpty() &&
             (settings.sideFilter == "all" || sample.side.wire == settings.sideFilter) &&
             (settings.gradeFilter == "all" || sample.grade.wire == settings.gradeFilter) &&
-            (settings.bookFilter != "actionable" || sample.status == SetupStatus.ACTIVE) &&
             (q.isEmpty() || "MODEL".contains(q) || q.contains("MODEL"))
 
         val visible = when {
@@ -122,9 +121,9 @@ class ScannerViewModel @Inject constructor(
             settings = settings,
             scanProgress = scanProgress,
             visibleSetups = visible,
-            totalFoundCount = storedRows.size,
-            activeFoundCount = storedRows.count { it.status == SetupStatus.ACTIVE },
-            showingSample = visible.size == 1 && visible[0].isSample && storedRows.isEmpty(),
+            totalFoundCount = entryNowStored.size,
+            activeFoundCount = entryNowStored.size,
+            showingSample = visible.size == 1 && visible[0].isSample && entryNowStored.isEmpty(),
             searchQuery = query,
         )
     }.stateIn(
