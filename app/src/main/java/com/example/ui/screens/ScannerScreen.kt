@@ -66,12 +66,18 @@ import com.example.domain.engine.OsflEngine
 import com.example.domain.model.SetupSide
 import com.example.domain.model.SetupStatus
 import com.example.domain.model.TradeSetup
+import com.example.ui.components.ActivityFilterBar
 import com.example.ui.components.BackgroundOnboardingDialog
 import com.example.ui.components.MacroLivePill
+import com.example.ui.components.MarketActivitySummaryCard
 import com.example.ui.components.MarketScanPipelinePanel
 import com.example.ui.components.OsflErrorBanner
 import com.example.ui.components.OsflSegChip
+import com.example.ui.components.RankedCoinRow
+import com.example.ui.components.ScannerViewTabBar
+import com.example.ui.components.SetupActivityInlineStrip
 import com.example.ui.theme.OsflTheme
+import com.example.ui.viewmodel.ScannerDashboardTab
 import com.example.ui.viewmodel.ScannerUiState
 import com.example.ui.viewmodel.ScannerViewModel
 
@@ -143,6 +149,34 @@ fun ScannerScreen(
                 HorizontalDivider(color = OsflTheme.colors.line)
             }
 
+            item(key = "activity_dashboard") {
+                MarketActivitySummaryCard(
+                    state = state,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                )
+                HorizontalDivider(color = OsflTheme.colors.line)
+            }
+
+            item(key = "view_tabs") {
+                ScannerViewTabBar(
+                    selectedTab = state.selectedTab,
+                    setupsCount = if (state.showingSample) 0 else state.activeFoundCount,
+                    rankedCount = state.totalRankedCount,
+                    onSelectTab = viewModel::setSelectedTab,
+                )
+                HorizontalDivider(color = OsflTheme.colors.line)
+            }
+
+            if (state.selectedTab == ScannerDashboardTab.RANKED_COINS) {
+                item(key = "activity_filter_bar") {
+                    ActivityFilterBar(
+                        selectedFilter = state.activityFilter,
+                        onSelectFilter = viewModel::setActivityFilter,
+                    )
+                    HorizontalDivider(color = OsflTheme.colors.line)
+                }
+            }
+
             val bannerMsgRes = when (state.scanProgress.errorKind) {
                 ScanErrorKind.RESTRICTED_REGION -> R.string.error_restricted_region
                 ScanErrorKind.NETWORK -> R.string.error_network
@@ -163,13 +197,13 @@ fun ScannerScreen(
                         onRetry = viewModel::onScanOrStopClick,
                     )
                 }
-            } else if (state.scanProgress.errorKind == ScanErrorKind.NO_SETUPS) {
+            } else if (state.scanProgress.errorKind == ScanErrorKind.NO_SETUPS && state.selectedTab == ScannerDashboardTab.SETUPS) {
                 item(key = "no_setups_banner") {
                     OsflErrorBanner(
                         message = if (state.settings.macroOnly) {
-                            "No entry-now valid-zone signals inside a New York macro (expired & >0.5R setups excluded). Switch to Any time or retry later."
+                            "No entry-now valid-zone signals inside a New York macro (expired & >0.5R setups excluded). Switch to Any time or inspect Ranked Coins."
                         } else {
-                            "No entry-now valid-zone signals right now (expired & >0.5R setups excluded). Stack 5m or retry later."
+                            "No entry-now valid-zone signals right now (expired & >0.5R setups excluded). Inspect Ranked Coins or retry later."
                         },
                         onRetry = viewModel::onScanOrStopClick,
                     )
@@ -178,43 +212,96 @@ fun ScannerScreen(
 
             item(key = "book_bar") {
                 BookHeaderBar(
+                    selectedTab = state.selectedTab,
                     showingSample = state.showingSample,
-                    shownCount = state.visibleSetups.size,
-                    totalCount = state.totalFoundCount,
-                    activeCount = state.activeFoundCount,
+                    shownCount = if (state.selectedTab == ScannerDashboardTab.SETUPS) {
+                        state.visibleSetups.size
+                    } else {
+                        state.rankedCoins.size
+                    },
+                    totalCount = if (state.selectedTab == ScannerDashboardTab.SETUPS) {
+                        state.totalFoundCount
+                    } else {
+                        state.totalRankedCount
+                    },
+                    activeCount = if (state.selectedTab == ScannerDashboardTab.SETUPS) {
+                        state.activeFoundCount
+                    } else {
+                        state.activeRankedCount
+                    },
                     query = state.searchQuery,
                     onQueryChange = viewModel::onSearchQueryChanged,
                 )
             }
 
-            if (state.visibleSetups.isEmpty()) {
-                item(key = "empty_rows") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(
-                            text = if (state.scanProgress.isScanning) {
-                                "Scanning USD-M perpetuals for entry-now valid zones…"
-                            } else {
-                                "No entry-now valid-zone setups match the current filter."
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = OsflTheme.colors.muted,
+            if (state.selectedTab == ScannerDashboardTab.SETUPS) {
+                if (state.visibleSetups.isEmpty()) {
+                    item(key = "empty_rows") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = if (state.scanProgress.isScanning) {
+                                    "Scanning USD-M perpetuals for entry-now valid zones…"
+                                } else {
+                                    "No entry-now valid-zone setups match the current filter."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = OsflTheme.colors.muted,
+                            )
+                        }
+                    }
+                } else {
+                    items(
+                        items = state.visibleSetups,
+                        key = { it.id },
+                    ) { setup ->
+                        SetupBookRow(
+                            setup = setup,
+                            onClick = { onOpenSetupDetail(setup.id) },
                         )
                     }
                 }
             } else {
-                items(
-                    items = state.visibleSetups,
-                    key = { it.id },
-                ) { setup ->
-                    SetupBookRow(
-                        setup = setup,
-                        onClick = { onOpenSetupDetail(setup.id) },
-                    )
+                if (state.rankedCoins.isEmpty()) {
+                    item(key = "empty_ranked_rows") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = if (state.scanProgress.isScanning) {
+                                    "Computing closed-candle ATR%, RVOL, Momentum%, ADX & Regime…"
+                                } else if (state.totalRankedCount == 0) {
+                                    "Run Scan Binance to rank eligible USDT-M futures coins by Market Activity."
+                                } else {
+                                    "No ranked coins match the current activity filter or symbol search."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = OsflTheme.colors.muted,
+                            )
+                        }
+                    }
+                } else {
+                    val setupBySymbol = state.visibleSetups
+                        .filter { !it.isSample }
+                        .associateBy { it.symbol }
+                    items(
+                        items = state.rankedCoins.mapIndexed { idx, coin -> (idx + 1) to coin },
+                        key = { (_, coin) -> "${coin.symbol}_${coin.tf}" },
+                    ) { (rank, coin) ->
+                        RankedCoinRow(
+                            rank = rank,
+                            activity = coin,
+                            matchingSetupId = setupBySymbol[coin.symbol]?.id,
+                            onOpenSetup = onOpenSetupDetail,
+                        )
+                    }
                 }
             }
         }
@@ -578,6 +665,7 @@ private fun ControlGroup(
 
 @Composable
 private fun BookHeaderBar(
+    selectedTab: ScannerDashboardTab,
     showingSample: Boolean,
     shownCount: Int,
     totalCount: Int,
@@ -594,7 +682,9 @@ private fun BookHeaderBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = if (showingSample) {
+            text = if (selectedTab == ScannerDashboardTab.RANKED_COINS) {
+                "$shownCount of $totalCount ranked · $activeCount active/momentum"
+            } else if (showingSample) {
                 "Showing the model map until a live scan returns"
             } else {
                 "$shownCount shown · $activeCount entry now (expired excluded)"
@@ -796,6 +886,10 @@ private fun SetupBookRow(
             if (setup.breaker != null) {
                 MetricInline("2nd BRK", OsflEngine.fmtPx(setup.breaker.entry, dp))
             }
+        }
+
+        setup.activity?.let { act ->
+            SetupActivityInlineStrip(activity = act)
         }
     }
     HorizontalDivider(color = OsflTheme.colors.line)

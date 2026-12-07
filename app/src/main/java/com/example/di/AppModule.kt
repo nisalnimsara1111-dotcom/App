@@ -2,6 +2,8 @@ package com.example.di
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.local.OsflDao
 import com.example.data.local.OsflDatabase
 import com.squareup.moshi.Moshi
@@ -22,6 +24,12 @@ import javax.inject.Singleton
 private class PreferIpv4Dns : Dns {
     override fun lookup(hostname: String): List<InetAddress> =
         Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+}
+
+private val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE trades ADD COLUMN feeUsdt REAL NOT NULL DEFAULT 0.0")
+    }
 }
 
 @Module
@@ -55,6 +63,7 @@ object AppModule {
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): OsflDatabase =
         Room.databaseBuilder(context, OsflDatabase::class.java, "osfl_scanner.db")
+            .addMigrations(MIGRATION_2_3)
             .fallbackToDestructiveMigration(dropAllTables = true)
             .build()
 

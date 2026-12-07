@@ -12,7 +12,10 @@ import com.example.data.preferences.TradeMode
 import com.example.data.preferences.TradeRiskMode
 import com.example.data.security.KeystoreCrypto
 import com.example.domain.engine.OsflEngine
+import com.example.domain.model.ActivityStatus
+import com.example.domain.model.CoinMarketActivity
 import com.example.domain.model.MacroWindow
+import com.example.domain.model.MarketRegime
 import com.example.domain.model.SetupGrade
 import com.example.domain.model.SetupSide
 import com.example.domain.model.SetupStatus
@@ -191,8 +194,23 @@ class TradeManagerTest {
         assertEquals(TradeEntity.STATUS_LOSS_SL, ethClosed.status)
         assertTrue(ethClosed.realizedPnlUsdt < 0.0)
 
-        val expectedSolPnl = (142.00 - 137.50) * (10.0 / 142.00)
-        val expectedEthPnl = (2500.00 - 2525.00) * (10.0 / 2500.00)
+        val expectedSolQty = 10.0 / 142.00
+        val expectedSolEntryFee = 142.00 * expectedSolQty * TradeManager.FUTURES_TAKER_FEE_RATE
+        val expectedSolExitFee = 137.50 * expectedSolQty * TradeManager.FUTURES_TAKER_FEE_RATE
+        val expectedSolTotalFee = expectedSolEntryFee + expectedSolExitFee
+        val expectedSolPnl = (142.00 - 137.50) * expectedSolQty - expectedSolTotalFee
+
+        val expectedEthQty = 10.0 / 2500.00
+        val expectedEthEntryFee = 2500.00 * expectedEthQty * TradeManager.FUTURES_TAKER_FEE_RATE
+        val expectedEthExitFee = 2525.00 * expectedEthQty * TradeManager.FUTURES_TAKER_FEE_RATE
+        val expectedEthTotalFee = expectedEthEntryFee + expectedEthExitFee
+        val expectedEthPnl = (2500.00 - 2525.00) * expectedEthQty - expectedEthTotalFee
+
+        assertEquals(expectedSolTotalFee, solClosed.feeUsdt, 1e-6)
+        assertEquals(expectedSolPnl, solClosed.realizedPnlUsdt, 1e-6)
+        assertEquals(expectedEthTotalFee, ethClosed.feeUsdt, 1e-6)
+        assertEquals(expectedEthPnl, ethClosed.realizedPnlUsdt, 1e-6)
+
         val expectedBalance = 100.0 + expectedSolPnl + expectedEthPnl
         assertEquals(expectedBalance, settingsStore.current().paperBalanceUsdt, 1e-4)
     }
@@ -457,6 +475,155 @@ class TradeManagerTest {
         assertEquals(0.0004290, resolved.liqSl ?: 0.0, 1e-8)
         assertEquals(0.0003968, resolved.liqTp ?: 0.0, 1e-8)
     }
+
+    @Test
+    fun `live bracket places SL and TP via Binance algoOrder endpoint and computes entry fee`() = runTest {
+        val capturedCalls = mutableListOf<Pair<String, String>>()
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val okHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val query = req.url.encodedQuery.orEmpty()
+                capturedCalls.add(path to query)
+                val body = when {
+                    path.contains("/fapi/v1/positionSide/dual") -> """{"dualSidePosition":false}"""
+                    path.contains("/fapi/v1/marginType") -> """{"code":200,"msg":"success"}"""
+                    path.contains("/fapi/v1/leverage") -> """{"leverage":20,"symbol":"SOLUSDT"}"""
+                    path.contains("/fapi/v1/order") -> """{"orderId":9001,"symbol":"SOLUSDT","status":"FILLED","side":"SELL","type":"MARKET","avgPrice":"142.00","executedQty":"0.070"}"""
+                    path.contains("/fapi/v1/userTrades") -> """[{"symbol":"SOLUSDT","id":1,"orderId":9001,"side":"SELL","price":"142.00","qty":"0.070","realizedPnl":"0","commission":"0.00497","commissionAsset":"USDT","time":1700000900000}]"""
+                    path.contains("/fapi/v1/algoOrder") -> {
+                        val algoId = if (query.contains("STOP_MARKET")) 7001L else 7002L
+                        """{"algoId":$algoId,"clientAlgoId":"c1","algoType":"CONDITIONAL","symbol":"SOLUSDT","algoStatus":"NEW"}"""
+                    }
+                    else -> "{}"
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val signedClient = BinanceSignedClient(okHttp, moshi)
+        val rules = com.example.data.network.SymbolTradingRules(
+            symbol = "SOLUSDT",
+            tickSize = "0.01",
+            stepSize = "0.001",
+            minQty = 0.001,
+            minNotional = 5.0,
+        )
+        val res = signedClient.placeSellShortBracketOrder(
+            apiKey = "k",
+            apiSecret = "s",
+            symbol = "SOLUSDT",
+            rules = rules,
+            marginUsdt = 0.50,
+            leverage = 20,
+            referencePrice = 142.00,
+            slPrice = 144.00,
+            tpPrice = 138.00,
+            useTestnet = false,
+        )
+
+        assertEquals(9001L, res.orderId)
+        assertEquals(7001L, res.slOrderId)
+        assertEquals(7002L, res.tpOrderId)
+        assertNull(res.protectionWarning)
+        assertEquals(0.00497, res.entryFeeUsdt, 1e-6)
+
+        val algoCalls = capturedCalls.filter { it.first == "/fapi/v1/algoOrder" }
+        assertEquals(2, algoCalls.size)
+        assertTrue(algoCalls.any { it.second.contains("algoType=CONDITIONAL") && it.second.contains("type=STOP_MARKET") && it.second.contains("triggerPrice=144") })
+        assertTrue(algoCalls.any { it.second.contains("algoType=CONDITIONAL") && it.second.contains("type=TAKE_PROFIT_MARKET") && it.second.contains("triggerPrice=138") })
+    }
+
+    @Test
+    fun `evaluateOpenTradesOnLiveTick closes paper trade immediately on post-entry candle TP or SL wick`() = runTest {
+        val solShort = sampleSetup("SOLUSDT", SetupSide.SHORT, entry = 142.00, sl = 144.00, tp = 138.00)
+        tradeManager.processDiscoveredSetups(listOf(solShort))
+
+        val opened = db.osflDao().getOpenTradesByMode(TradeMode.PAPER.wire).first()
+        // Pre-open candle wick below TP must NOT falsely close the trade
+        tradeManager.evaluateOpenTradesOnLiveTick(
+            symbol = "SOLUSDT",
+            livePrice = 141.50,
+            candleHigh = 145.00,
+            candleLow = 136.00,
+            candleStartMs = opened.openedAtMs - 60_000L,
+        )
+        assertEquals(1, db.osflDao().getOpenTradesByMode(TradeMode.PAPER.wire).size)
+
+        // Post-open candle wick reaching TP closes trade immediately at TP with round-trip fees
+        tradeManager.evaluateOpenTradesOnLiveTick(
+            symbol = "SOLUSDT",
+            livePrice = 140.00,
+            candleHigh = 142.50,
+            candleLow = 137.90,
+            candleStartMs = opened.openedAtMs + 1_000L,
+        )
+        assertEquals(0, db.osflDao().getOpenTradesByMode(TradeMode.PAPER.wire).size)
+        val closed = db.osflDao().getTradeById(opened.id)!!
+        assertEquals(TradeEntity.STATUS_WIN_TP, closed.status)
+        assertEquals(138.00, closed.exitPrice ?: 0.0, 1e-6)
+        assertTrue(closed.feeUsdt > 0.0)
+    }
+
+    @Test
+    fun `processDiscoveredSetups skips SLOW_MARKET coins and prioritizes higher Market Activity Score`() = runTest {
+        settingsStore.setMaxConcurrentTrades(1)
+        val slowSetup = sampleSetup("SOLUSDT", SetupSide.SHORT, entry = 142.30, sl = 144.00, tp = 138.90).copy(
+            activity = sampleActivity("SOLUSDT", score = 25, status = ActivityStatus.SLOW_MARKET, regime = MarketRegime.LOW_VOLATILITY),
+        )
+        val moderateSetup = sampleSetup("XRPUSDT", SetupSide.SHORT, entry = 0.602, sl = 0.610, tp = 0.586).copy(
+            activity = sampleActivity("XRPUSDT", score = 50, status = ActivityStatus.MODERATE, regime = MarketRegime.RANGING),
+        )
+        val highlyActiveSetup = sampleSetup("ETHUSDT", SetupSide.SHORT, entry = 2505.0, sl = 2520.0, tp = 2475.0).copy(
+            activity = sampleActivity("ETHUSDT", score = 88, status = ActivityStatus.HIGHLY_ACTIVE, regime = MarketRegime.VOLATILITY_EXPANSION),
+        )
+
+        val opened = tradeManager.processDiscoveredSetups(listOf(slowSetup, moderateSetup, highlyActiveSetup))
+        assertEquals(1, opened)
+        val openTrades = db.osflDao().getOpenTradesByMode(TradeMode.PAPER.wire)
+        assertEquals(1, openTrades.size)
+        assertEquals("ETHUSDT", openTrades.single().symbol)
+    }
+
+    private fun sampleActivity(
+        symbol: String,
+        score: Int,
+        status: ActivityStatus,
+        regime: MarketRegime,
+    ): CoinMarketActivity = CoinMarketActivity(
+        symbol = symbol,
+        tf = "15m",
+        lastPrice = 100.0,
+        quoteVolume24h = 25_000_000.0,
+        dp = 2,
+        score = score,
+        atrPct = if (status == ActivityStatus.SLOW_MARKET) 0.10 else 0.95,
+        atrBaselinePct = 0.65,
+        atrExpansionRatio = if (status == ActivityStatus.SLOW_MARKET) 0.70 else 1.46,
+        rvol = if (status == ActivityStatus.SLOW_MARKET) 0.45 else 2.15,
+        momentumPct = if (status == ActivityStatus.SLOW_MARKET) 0.08 else -2.80,
+        momentumAccelPct = if (status == ActivityStatus.SLOW_MARKET) -0.05 else 0.75,
+        adx = if (regime == MarketRegime.RANGING) 14.0 else 30.0,
+        plusDi = 14.0,
+        minusDi = 28.0,
+        volumeAccelRatio = if (status == ActivityStatus.SLOW_MARKET) 0.65 else 1.55,
+        regime = regime,
+        status = status,
+        reason = "Test activity profile",
+        atrComponentScore = score.toDouble(),
+        rvolComponentScore = score.toDouble(),
+        momentumComponentScore = score.toDouble(),
+        adxComponentScore = score.toDouble(),
+        volAccelComponentScore = score.toDouble(),
+        updatedAtMs = 1_700_000_900_000L,
+    )
 
     private fun sampleSetup(
         symbol: String,

@@ -122,6 +122,7 @@ data class TradeSetup(
     val candlesSinceEntry: Int? = null,
     val progressR: Double? = null,
     val inValidZone: Boolean = false,
+    val activity: CoinMarketActivity? = null,
 ) {
     fun effectiveSl(usePrevLiquidity: Boolean): Double =
         if (usePrevLiquidity) (liqSl ?: sl) else sl

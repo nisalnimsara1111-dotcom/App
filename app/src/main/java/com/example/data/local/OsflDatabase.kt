@@ -65,6 +65,7 @@ data class TradeEntity(
     val slOrderId: Long? = null,
     val tpOrderId: Long? = null,
     val notes: String? = null,
+    val feeUsdt: Double = 0.0,
 ) {
     val isOpen: Boolean get() = status == STATUS_OPEN
 
@@ -165,7 +166,7 @@ interface OsflDao {
         TradeEntity::class,
         SymbolRuleEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class OsflDatabase : RoomDatabase() {

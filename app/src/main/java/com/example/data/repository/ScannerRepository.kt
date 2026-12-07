@@ -6,10 +6,14 @@ import com.example.data.local.StoredSetupEntity
 import com.example.data.local.SymbolRuleEntity
 import com.example.data.network.BinanceApiException
 import com.example.data.network.BinanceFuturesClient
+import com.example.data.network.Ticker24hrDto
 import com.example.data.preferences.SettingsStore
 import com.example.data.trading.TradeManager
+import com.example.domain.engine.MarketActivityEngine
 import com.example.domain.engine.OsflEngine
+import com.example.domain.model.ActivityStatus
 import com.example.domain.model.Candle
+import com.example.domain.model.CoinMarketActivity
 import com.example.domain.model.FindSetupsOptions
 import com.example.domain.model.SetupGrade
 import com.example.domain.model.SetupSide
@@ -92,6 +96,9 @@ class ScannerRepository @Inject constructor(
 
     private val _scanState = MutableStateFlow(ScanProgressState())
     val scanState: StateFlow<ScanProgressState> = _scanState.asStateFlow()
+
+    private val _rankedCoins = MutableStateFlow<List<CoinMarketActivity>>(emptyList())
+    val rankedCoinsFlow: StateFlow<List<CoinMarketActivity>> = _rankedCoins.asStateFlow()
 
     val storedSetupsFlow: Flow<List<TradeSetup>> = osflDao.observeStoredSetups().map { entities ->
         entities.mapNotNull { entity ->
@@ -315,12 +322,17 @@ class ScannerRepository @Inject constructor(
                     osflDao.upsertSymbolRules(ruleEntities)
                 }
 
-                val volMap = HashMap<String, Double>(tickers.size)
+                val tickerMap = HashMap<String, Ticker24hrDto>(tickers.size)
                 for (t in tickers) {
-                    volMap[t.symbol] = t.quoteVolume?.toDoubleOrNull() ?: 0.0
+                    tickerMap[t.symbol] = t
                 }
 
-                data class UniverseItem(val symbol: String, val vol: Double, val dp: Int)
+                data class UniverseItem(
+                    val symbol: String,
+                    val vol: Double,
+                    val dp: Int,
+                    val preRankScore: Double,
+                )
                 val universe = ArrayList<UniverseItem>()
                 var skippedPre = 0
                 for (sym in info.symbols) {
@@ -328,20 +340,36 @@ class ScannerRepository @Inject constructor(
                     val reason = OsflEngine.rejectReason(candidate)
                     if (reason == "stock-or-premarket" || reason == "excluded-base") skippedPre++
                     if (reason.isNotEmpty()) continue
-                    val vol = volMap[sym.symbol] ?: 0.0
+                    val ticker = tickerMap[sym.symbol]
+                    val vol = ticker?.quoteVolume?.toDoubleOrNull() ?: 0.0
                     if (vol < minVol) continue
+                    val lastPx = ticker?.lastPrice?.toDoubleOrNull() ?: 0.0
+                    val highPx = ticker?.highPrice?.toDoubleOrNull() ?: 0.0
+                    val lowPx = ticker?.lowPrice?.toDoubleOrNull() ?: 0.0
+                    val absChangePct = kotlin.math.abs(ticker?.priceChangePercent?.toDoubleOrNull() ?: 0.0)
+                    val tradeCount = ticker?.count ?: 0L
+                    val preScore = MarketActivityEngine.preRankTickerScore(
+                        quoteVolume24h = vol,
+                        highPrice = highPx,
+                        lowPrice = lowPx,
+                        lastPrice = lastPx,
+                        absPriceChangePct = absChangePct,
+                        tradeCount = tradeCount,
+                    )
                     universe.add(
                         UniverseItem(
                             symbol = sym.symbol,
                             vol = vol,
-                            dp = OsflEngine.dpOf(candidate.tickSize, 1.0),
+                            dp = OsflEngine.dpOf(candidate.tickSize, if (lastPx > 0.0) lastPx else 1.0),
+                            preRankScore = preScore,
                         ),
                     )
                 }
 
-                universe.sortByDescending { it.vol }
+                // Never select coins by volume alone: pre-rank by 24h range, price move, participation count, and log-volume
+                universe.sortByDescending { it.preRankScore }
                 val capped = universe.take(160)
-                val note = "${capped.size} of ${universe.size} USDT-M perps above ${OsflEngine.fmtVol(minVol)}. Skipped equity, index, stable, and non-trading names ($skippedPre tagged)."
+                val note = "${capped.size} of ${universe.size} USDT-M perps (activity pre-ranked above ${OsflEngine.fmtVol(minVol)}). Skipped equity, index, stable, and non-trading names ($skippedPre tagged)."
 
                 if (capped.isEmpty()) {
                     _scanState.update {
@@ -380,6 +408,7 @@ class ScannerRepository @Inject constructor(
                 val candleCache = ConcurrentHashMap<String, List<Candle>>()
                 val refCache = ConcurrentHashMap<String, CompletableDeferred<List<Candle>?>>()
                 val collected = ConcurrentHashMap.newKeySet<TradeSetup>()
+                val activityBySeries = ConcurrentHashMap<String, CoinMarketActivity>()
                 val cursor = AtomicInteger(0)
                 val doneCounter = AtomicInteger(0)
 
@@ -449,6 +478,18 @@ class ScannerRepository @Inject constructor(
                                 val candles = candleCache[seriesKey] ?: binanceClient.fetchKlines(sym.symbol, tf).also { fetched ->
                                     candleCache[seriesKey] = fetched
                                 }
+                                val activity = MarketActivityEngine.analyze(
+                                    symbol = sym.symbol,
+                                    tf = tf,
+                                    candles = candles,
+                                    quoteVolume24h = sym.vol,
+                                    dp = sym.dp,
+                                    nowMs = System.currentTimeMillis(),
+                                )
+                                if (activity != null) {
+                                    activityBySeries[seriesKey] = activity
+                                }
+
                                 val found = OsflEngine.findSetups(
                                     candles = candles,
                                     tf = tf,
@@ -462,7 +503,9 @@ class ScannerRepository @Inject constructor(
                                     vol = sym.vol,
                                     dp = sym.dp,
                                     isSample = false,
-                                )
+                                ).map { setup ->
+                                    if (activity != null) setup.copy(activity = activity) else setup
+                                }
                                 if (found.isNotEmpty()) {
                                     collected.addAll(found)
                                     osflDao.upsertCandleSeries(
@@ -484,6 +527,12 @@ class ScannerRepository @Inject constructor(
                             }
 
                             val finished = doneCounter.incrementAndGet()
+                            if (finished % 20 == 0 && activityBySeries.isNotEmpty()) {
+                                val interim = activityBySeries.values
+                                    .groupBy { it.symbol }
+                                    .mapNotNull { (_, list) -> list.maxByOrNull { it.score } }
+                                _rankedCoins.value = MarketActivityEngine.rankActivities(interim)
+                            }
                             _scanState.update {
                                 it.copy(
                                     completedJobs = finished,
@@ -505,8 +554,15 @@ class ScannerRepository @Inject constructor(
                     )
                 }
 
+                // Rank all eligible scanned coins by Market Activity Score (keep highest activity TF per coin)
+                val bestCoinActivities = activityBySeries.values
+                    .groupBy { it.symbol }
+                    .mapNotNull { (_, list) -> list.maxByOrNull { it.score } }
+                val rankedCoins = MarketActivityEngine.rankActivities(bestCoinActivities)
+                _rankedCoins.value = rankedCoins
+
                 val validEntryNow = collected.filter { it.status == SetupStatus.ACTIVE && it.inValidZone }
-                val sorted = OsflEngine.sortSetups(validEntryNow)
+                val sorted = sortSetupsWithActivity(validEntryNow)
                 val nowMs = System.currentTimeMillis()
                 osflDao.replaceStoredSetups(
                     sorted.map { setup ->
@@ -531,6 +587,8 @@ class ScannerRepository @Inject constructor(
                 val openedTrades = tradeManager.processDiscoveredSetups(sorted)
 
                 val activeCount = sorted.size
+                val slowCount = rankedCoins.count { it.status == ActivityStatus.SLOW_MARKET }
+                val topCoinText = rankedCoins.firstOrNull()?.let { " · Top #1 ${it.symbol} (${it.score})" }.orEmpty()
                 val elapsed = (System.currentTimeMillis() - scanStartMs).coerceAtLeast(1L)
                 _scanState.update {
                     it.copy(
@@ -542,12 +600,12 @@ class ScannerRepository @Inject constructor(
                         liveMatchedCount = sorted.size,
                         openedTradesCount = openedTrades,
                         scanDurationMs = elapsed,
-                        noteText = note,
+                        noteText = "$note · Ranked ${rankedCoins.size} coins ($slowCount slow filtered)",
                         lastScanEpochMs = nowMs,
                         statusText = if (activeCount > 0) {
-                            "$activeCount entry-now valid-zone setups across ${capped.size} markets. $note"
+                            "$activeCount entry-now setups across ${capped.size} markets$topCoinText"
                         } else {
-                            "No entry-now valid-zone signals right now (expired & >0.5R excluded). $note"
+                            "No entry-now setups right now · Ranked ${rankedCoins.size} coins$topCoinText"
                         },
                         errorKind = if (sorted.isEmpty()) ScanErrorKind.NO_SETUPS else null,
                     )
@@ -601,5 +659,24 @@ class ScannerRepository @Inject constructor(
         } finally {
             scanMutex.unlock()
         }
+    }
+
+    private fun sortSetupsWithActivity(rows: List<TradeSetup>): List<TradeSetup> {
+        fun combinedScore(s: TradeSetup): Int {
+            val base = (if (s.status == SetupStatus.ACTIVE) 40 else 0) +
+                (if (s.inValidZone) 24 else 0) +
+                (if (s.grade == SetupGrade.A_PLUS) 20 else 0) +
+                (if (s.smt) 8 else 0) +
+                (if (s.macro.primary) 4 else 0)
+            val activityBonus = s.activity?.score ?: 50
+            val slowPenalty = if (s.activity?.status == ActivityStatus.SLOW_MARKET) -30 else 0
+            return base + activityBonus + slowPenalty
+        }
+        return rows.sortedWith(
+            compareByDescending<TradeSetup> { combinedScore(it) }
+                .thenByDescending { it.activity?.score ?: 0 }
+                .thenBy { it.candlesSinceEntry ?: Int.MAX_VALUE }
+                .thenByDescending { it.sweepTime },
+        )
     }
 }

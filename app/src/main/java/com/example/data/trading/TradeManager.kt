@@ -11,6 +11,7 @@ import com.example.data.preferences.SettingsStore
 import com.example.data.preferences.TradeMode
 import com.example.data.preferences.TradeRiskMode
 import com.example.data.preferences.UserSettings
+import com.example.domain.model.ActivityStatus
 import com.example.domain.model.SetupSide
 import com.example.domain.model.SetupStatus
 import com.example.domain.model.TradeSetup
@@ -120,11 +121,14 @@ class TradeManager @Inject constructor(
 
         if (settings.tradeMode == TradeMode.OFF) return@withLock 0
 
-        val candidates = setups.filter { setup ->
-            !setup.isSample &&
-                setup.status == SetupStatus.ACTIVE &&
-                (!settings.sellOnlyTrades || setup.side == SetupSide.SHORT)
-        }
+        val candidates = setups
+            .filter { setup ->
+                !setup.isSample &&
+                    setup.status == SetupStatus.ACTIVE &&
+                    (setup.activity == null || setup.activity.status != ActivityStatus.SLOW_MARKET) &&
+                    (!settings.sellOnlyTrades || setup.side == SetupSide.SHORT)
+            }
+            .sortedByDescending { it.activity?.score ?: 50 }
 
         var opened = 0
         for (setup in candidates) {
@@ -171,21 +175,28 @@ class TradeManager @Inject constructor(
         if (trade.mode == TradeMode.PAPER.wire) {
             val prices = binanceFuturesClient.fetchAllPrices(useTestnet = false)
             val exitPrice = prices[trade.symbol] ?: trade.lastPrice
-            val pnl = computeShortPnlUsdt(trade.entryPrice, exitPrice, trade.quantity)
+            val entryFeeAlreadyCharged = trade.feeUsdt > 0.0
+            val entryFee = if (entryFeeAlreadyCharged) trade.feeUsdt else estimateLegFeeUsdt(trade.entryPrice, trade.quantity)
+            val exitFee = estimateLegFeeUsdt(exitPrice, trade.quantity)
+            val totalFee = entryFee + exitFee
+            val grossPnl = computeTradePnlUsdt(trade.side, trade.entryPrice, exitPrice, trade.quantity)
+            val netPnl = grossPnl - totalFee
+            val walletDelta = if (entryFeeAlreadyCharged) grossPnl - exitFee else netPnl
             osflDao.upsertTrade(
                 trade.copy(
                     status = TradeEntity.STATUS_CLOSED_MANUAL,
                     lastPrice = exitPrice,
                     exitPrice = exitPrice,
-                    realizedPnlUsdt = pnl,
+                    realizedPnlUsdt = netPnl,
                     unrealizedPnlUsdt = 0.0,
+                    feeUsdt = totalFee,
                     closedAtMs = nowMs,
                 ),
             )
-            settingsStore.adjustPaperBalance(pnl)
+            settingsStore.adjustPaperBalance(walletDelta)
             _runtimeStatus.update {
                 it.copy(
-                    lastStatusMessage = "Closed Paper ${trade.symbol} at ${exitPrice} (${formatSignedUsdt(pnl)})",
+                    lastStatusMessage = "Closed Paper ${trade.symbol} at $exitPrice (Net ${formatSignedUsdt(netPnl)} · Fee $${formatFee(totalFee)})",
                     lastErrorMessage = null,
                 )
             }
@@ -198,29 +209,34 @@ class TradeManager @Inject constructor(
             }
             val rule = osflDao.getSymbolRule(trade.symbol)
             val stepSize = rule?.stepSize ?: "0.001"
-            val exitPrice = binanceSignedClient.closeShortPosition(
+            val closeRes = binanceSignedClient.closeShortPosition(
                 apiKey = creds.apiKey,
                 apiSecret = creds.apiSecret,
                 symbol = trade.symbol,
                 quantity = trade.quantity,
                 stepSize = stepSize,
                 useTestnet = false,
-            ) ?: trade.lastPrice
-            val pnl = computeShortPnlUsdt(trade.entryPrice, exitPrice, trade.quantity)
+            )
+            val exitPrice = closeRes.exitPrice ?: trade.lastPrice
+            val entryFee = if (trade.feeUsdt > 0.0) trade.feeUsdt else estimateLegFeeUsdt(trade.entryPrice, trade.quantity)
+            val exitFee = closeRes.exitFeeUsdt ?: estimateLegFeeUsdt(exitPrice, trade.quantity)
+            val totalFee = entryFee + exitFee
+            val netPnl = computeTradePnlUsdt(trade.side, trade.entryPrice, exitPrice, trade.quantity) - totalFee
             osflDao.upsertTrade(
                 trade.copy(
                     status = TradeEntity.STATUS_CLOSED_MANUAL,
                     lastPrice = exitPrice,
                     exitPrice = exitPrice,
-                    realizedPnlUsdt = pnl,
+                    realizedPnlUsdt = netPnl,
                     unrealizedPnlUsdt = 0.0,
+                    feeUsdt = totalFee,
                     closedAtMs = nowMs,
                 ),
             )
             runCatching { syncLiveAccountAndPositions(settings) }
             _runtimeStatus.update {
                 it.copy(
-                    lastStatusMessage = "Closed Live ${trade.symbol} SHORT (${formatSignedUsdt(pnl)})",
+                    lastStatusMessage = "Closed Live ${trade.symbol} SHORT (Net ${formatSignedUsdt(netPnl)} · Fee $${formatFee(totalFee)})",
                     lastErrorMessage = null,
                     apiError = null,
                 )
@@ -345,10 +361,12 @@ class TradeManager @Inject constructor(
         val notional = margin * leverage
 
         if (settings.tradeMode == TradeMode.PAPER) {
-            if (settings.paperBalanceUsdt < margin) {
+            val qty = notional / livePrice
+            val entryFee = estimateLegFeeUsdt(livePrice, qty)
+            if (settings.paperBalanceUsdt < margin + entryFee) {
                 return Result.failure(IllegalStateException("Insufficient Paper balance."))
             }
-            val qty = notional / livePrice
+            val initialUnrealized = -entryFee - estimateLegFeeUsdt(livePrice, qty)
             val trade = TradeEntity(
                 id = tradeId,
                 setupId = setup.id,
@@ -368,16 +386,18 @@ class TradeManager @Inject constructor(
                 lastPrice = livePrice,
                 exitPrice = null,
                 realizedPnlUsdt = 0.0,
-                unrealizedPnlUsdt = 0.0,
+                unrealizedPnlUsdt = initialUnrealized,
                 dp = setup.dp,
                 openedAtMs = nowMs,
                 closedAtMs = null,
                 notes = "Paper · $riskLabel SL/TP",
+                feeUsdt = entryFee,
             )
             osflDao.upsertTrade(trade)
+            settingsStore.adjustPaperBalance(-entryFee)
             _runtimeStatus.update {
                 it.copy(
-                    lastStatusMessage = "Opened Paper ${setup.side.alertUpper} ${setup.symbol} ($riskLabel) @ $livePrice",
+                    lastStatusMessage = "Opened Paper ${setup.side.alertUpper} ${setup.symbol} ($riskLabel) @ $livePrice · Entry fee $${formatFee(entryFee)}",
                     lastErrorMessage = null,
                 )
             }
@@ -390,7 +410,7 @@ class TradeManager @Inject constructor(
                 return Result.failure(err)
             }
 
-            // Double-check live Binance positions so max 2 concurrent trades is strictly enforced
+            // Double-check live Binance positions so max concurrent trades is strictly enforced
             val livePositions = runCatching {
                 binanceSignedClient.fetchOpenPositions(creds.apiKey, creds.apiSecret, useTestnet = false)
             }.getOrElse { err ->
@@ -424,6 +444,7 @@ class TradeManager @Inject constructor(
                     tpPrice = targetTp,
                     useTestnet = false,
                 )
+                val initialUnrealized = -exec.entryFeeUsdt - estimateLegFeeUsdt(exec.avgPrice, exec.executedQty)
                 val trade = TradeEntity(
                     id = tradeId,
                     setupId = setup.id,
@@ -443,7 +464,7 @@ class TradeManager @Inject constructor(
                     lastPrice = exec.avgPrice,
                     exitPrice = null,
                     realizedPnlUsdt = 0.0,
-                    unrealizedPnlUsdt = 0.0,
+                    unrealizedPnlUsdt = initialUnrealized,
                     dp = setup.dp,
                     openedAtMs = nowMs,
                     closedAtMs = null,
@@ -451,12 +472,14 @@ class TradeManager @Inject constructor(
                     slOrderId = exec.slOrderId,
                     tpOrderId = exec.tpOrderId,
                     notes = exec.protectionWarning ?: "Live · $riskLabel SL/TP",
+                    feeUsdt = exec.entryFeeUsdt,
                 )
                 osflDao.upsertTrade(trade)
                 runCatching { syncLiveAccountAndPositions(settings) }
+                val slTpTag = "SL#${exec.slOrderId ?: "failsafe"} TP#${exec.tpOrderId ?: "failsafe"}"
                 _runtimeStatus.update {
                     it.copy(
-                        lastStatusMessage = "Live SHORT ${setup.symbol} filled @ ${exec.avgPrice}",
+                        lastStatusMessage = "Live SHORT ${setup.symbol} filled @ ${exec.avgPrice} ($slTpTag · Fee $${formatFee(exec.entryFeeUsdt)})",
                         lastErrorMessage = exec.protectionWarning,
                         apiError = null,
                     )
@@ -498,6 +521,60 @@ class TradeManager @Inject constructor(
         return info.symbols.firstOrNull { it.symbol == symbol }?.toSymbolPrecision()
     }
 
+    suspend fun evaluateOpenTradesOnLiveTick(
+        symbol: String,
+        livePrice: Double,
+        candleHigh: Double? = null,
+        candleLow: Double? = null,
+        candleStartMs: Long? = null,
+    ) {
+        if (!livePrice.isFinite() || livePrice <= 0.0) return
+        var needsLiveSync = false
+        tradeMutex.withLock {
+            val nowMs = System.currentTimeMillis()
+            val openPaper = osflDao.getOpenTradesByMode(TradeMode.PAPER.wire).filter { it.symbol == symbol }
+            if (openPaper.isNotEmpty()) {
+                val postOpenBar = candleStartMs != null && candleStartMs >= (openPaper.minOf { it.openedAtMs })
+                val effHigh = if (postOpenBar && candleHigh != null) maxOf(livePrice, candleHigh) else livePrice
+                val effLow = if (postOpenBar && candleLow != null) minOf(livePrice, candleLow) else livePrice
+                for (trade in openPaper) {
+                    val useBarExtremes = candleStartMs != null && candleStartMs >= trade.openedAtMs
+                    val checkHigh = if (useBarExtremes) effHigh else livePrice
+                    val checkLow = if (useBarExtremes) effLow else livePrice
+                    evaluateSinglePaperTrade(
+                        trade = trade,
+                        livePrice = livePrice,
+                        checkHigh = checkHigh,
+                        checkLow = checkLow,
+                        nowMs = nowMs,
+                    )
+                }
+            }
+            val openLive = osflDao.getOpenTradesByMode(TradeMode.LIVE.wire).filter { it.symbol == symbol }
+            for (trade in openLive) {
+                val isShort = trade.side == SetupSide.SHORT.wire
+                val hitSl = if (isShort) livePrice >= trade.slPrice else livePrice <= trade.slPrice
+                val hitTp = if (isShort) livePrice <= trade.tpPrice else livePrice >= trade.tpPrice
+                if (hitSl || hitTp) {
+                    needsLiveSync = true
+                } else {
+                    val entryFee = if (trade.feeUsdt > 0.0) trade.feeUsdt else estimateLegFeeUsdt(trade.entryPrice, trade.quantity)
+                    val uPnl = computeNetUnrealizedPnlUsdt(trade.side, trade.entryPrice, livePrice, trade.quantity, entryFee)
+                    osflDao.upsertTrade(
+                        trade.copy(
+                            lastPrice = livePrice,
+                            unrealizedPnlUsdt = uPnl,
+                            feeUsdt = entryFee,
+                        ),
+                    )
+                }
+            }
+        }
+        if (needsLiveSync) {
+            refreshOpenTradesWithLivePrices()
+        }
+    }
+
     private suspend fun evaluatePaperTradesAgainstPrices(
         openPaper: List<TradeEntity>,
         prices: Map<String, Double>,
@@ -505,33 +582,68 @@ class TradeManager @Inject constructor(
     ) {
         for (trade in openPaper) {
             val livePrice = prices[trade.symbol] ?: continue
-            val isShort = trade.side == SetupSide.SHORT.wire
-            val hitSl = if (isShort) livePrice >= trade.slPrice else livePrice <= trade.slPrice
-            val hitTp = if (isShort) livePrice <= trade.tpPrice else livePrice >= trade.tpPrice
-            if (hitSl || hitTp) {
-                val exitPrice = livePrice
-                val pnl = computeTradePnlUsdt(trade.side, trade.entryPrice, exitPrice, trade.quantity)
-                val newStatus = if (hitSl) TradeEntity.STATUS_LOSS_SL else TradeEntity.STATUS_WIN_TP
-                osflDao.upsertTrade(
-                    trade.copy(
-                        status = newStatus,
-                        lastPrice = livePrice,
-                        exitPrice = exitPrice,
-                        realizedPnlUsdt = pnl,
-                        unrealizedPnlUsdt = 0.0,
-                        closedAtMs = nowMs,
-                    ),
-                )
-                settingsStore.adjustPaperBalance(pnl)
-            } else {
-                val uPnl = computeTradePnlUsdt(trade.side, trade.entryPrice, livePrice, trade.quantity)
-                osflDao.upsertTrade(
-                    trade.copy(
-                        lastPrice = livePrice,
-                        unrealizedPnlUsdt = uPnl,
-                    ),
+            evaluateSinglePaperTrade(
+                trade = trade,
+                livePrice = livePrice,
+                checkHigh = livePrice,
+                checkLow = livePrice,
+                nowMs = nowMs,
+            )
+        }
+    }
+
+    private suspend fun evaluateSinglePaperTrade(
+        trade: TradeEntity,
+        livePrice: Double,
+        checkHigh: Double,
+        checkLow: Double,
+        nowMs: Long,
+    ) {
+        val isShort = trade.side == SetupSide.SHORT.wire
+        val hitSl = if (isShort) checkHigh >= trade.slPrice else checkLow <= trade.slPrice
+        val hitTp = if (isShort) checkLow <= trade.tpPrice else checkHigh >= trade.tpPrice
+        val entryFeeAlreadyCharged = trade.feeUsdt > 0.0
+        val entryFee = if (entryFeeAlreadyCharged) trade.feeUsdt else estimateLegFeeUsdt(trade.entryPrice, trade.quantity)
+
+        if (hitSl || hitTp) {
+            val exitPrice = when {
+                hitSl && isShort -> maxOf(trade.slPrice, livePrice).takeIf { livePrice >= trade.slPrice } ?: trade.slPrice
+                hitSl && !isShort -> minOf(trade.slPrice, livePrice).takeIf { livePrice <= trade.slPrice } ?: trade.slPrice
+                hitTp && isShort -> minOf(trade.tpPrice, livePrice).takeIf { livePrice <= trade.tpPrice } ?: trade.tpPrice
+                else -> maxOf(trade.tpPrice, livePrice).takeIf { livePrice >= trade.tpPrice } ?: trade.tpPrice
+            }
+            val exitFee = estimateLegFeeUsdt(exitPrice, trade.quantity)
+            val totalFee = entryFee + exitFee
+            val grossPnl = computeTradePnlUsdt(trade.side, trade.entryPrice, exitPrice, trade.quantity)
+            val netRealizedPnl = grossPnl - totalFee
+            val walletDelta = if (entryFeeAlreadyCharged) grossPnl - exitFee else netRealizedPnl
+            val newStatus = if (hitSl) TradeEntity.STATUS_LOSS_SL else TradeEntity.STATUS_WIN_TP
+            osflDao.upsertTrade(
+                trade.copy(
+                    status = newStatus,
+                    lastPrice = livePrice,
+                    exitPrice = exitPrice,
+                    realizedPnlUsdt = netRealizedPnl,
+                    unrealizedPnlUsdt = 0.0,
+                    feeUsdt = totalFee,
+                    closedAtMs = nowMs,
+                ),
+            )
+            settingsStore.adjustPaperBalance(walletDelta)
+            _runtimeStatus.update {
+                it.copy(
+                    lastStatusMessage = "Paper ${trade.symbol} hit ${if (hitSl) "SL" else "TP"} @ $exitPrice (Net ${formatSignedUsdt(netRealizedPnl)} · Fee $${formatFee(totalFee)})",
                 )
             }
+        } else {
+            val uPnl = computeNetUnrealizedPnlUsdt(trade.side, trade.entryPrice, livePrice, trade.quantity, entryFee)
+            osflDao.upsertTrade(
+                trade.copy(
+                    lastPrice = livePrice,
+                    unrealizedPnlUsdt = uPnl,
+                    feeUsdt = entryFee,
+                ),
+            )
         }
     }
 
@@ -546,32 +658,165 @@ class TradeManager @Inject constructor(
         val nowMs = System.currentTimeMillis()
         for (trade in openLive) {
             val pos = posBySymbol[trade.symbol]
+            val isShort = trade.side == SetupSide.SHORT.wire
+            val entryFee = if (trade.feeUsdt > 0.0) trade.feeUsdt else estimateLegFeeUsdt(trade.entryPrice, trade.quantity)
+
             if (pos == null) {
-                // Position was closed on exchange (TP, SL, or manual on Binance)
-                val mark = runCatching {
-                    binanceFuturesClient.fetchAllPrices(useTestnet = false)[trade.symbol]
-                }.getOrNull() ?: trade.lastPrice
-                val hitTp = mark <= trade.tpPrice
+                // Position closed on Binance (by Algo SL/TP or manual on exchange): clean up sibling algo orders
+                binanceSignedClient.cancelAllOrdersForSymbol(creds.apiKey, creds.apiSecret, trade.symbol, useTestnet = false)
+
+                val closingSide = if (isShort) "BUY" else "SELL"
+                val fills = binanceSignedClient.fetchUserTrades(
+                    apiKey = creds.apiKey,
+                    apiSecret = creds.apiSecret,
+                    symbol = trade.symbol,
+                    startTime = (trade.openedAtMs - 5_000L).coerceAtLeast(0L),
+                    useTestnet = false,
+                )
+                val closingFills = fills.filter {
+                    it.side.equals(closingSide, ignoreCase = true) && it.time >= trade.openedAtMs - 5_000L
+                }
+                val totalClosedQty = closingFills.sumOf { it.qty.toDoubleOrNull() ?: 0.0 }
+                val fillExitPrice = if (totalClosedQty > 0.0) {
+                    closingFills.sumOf { (it.price.toDoubleOrNull() ?: 0.0) * (it.qty.toDoubleOrNull() ?: 0.0) } / totalClosedQty
+                } else {
+                    null
+                }
+                val mark = fillExitPrice
+                    ?: runCatching { binanceFuturesClient.fetchAllPrices(useTestnet = false)[trade.symbol] }.getOrNull()
+                    ?: trade.lastPrice
+
+                val fillExitFee = closingFills
+                    .filter { it.commissionAsset.equals("USDT", ignoreCase = true) }
+                    .sumOf { it.commission.toDoubleOrNull() ?: 0.0 }
+                    .takeIf { it > 0.0 }
+                    ?: estimateLegFeeUsdt(mark, trade.quantity)
+
+                val entryFillFee = fills
+                    .filter { it.orderId == trade.entryOrderId && it.commissionAsset.equals("USDT", ignoreCase = true) }
+                    .sumOf { it.commission.toDoubleOrNull() ?: 0.0 }
+                    .takeIf { it > 0.0 }
+                    ?: entryFee
+
+                val totalFee = entryFillFee + fillExitFee
+                val hitTp = if (isShort) {
+                    mark <= trade.tpPrice || kotlin.math.abs(mark - trade.tpPrice) < kotlin.math.abs(mark - trade.slPrice)
+                } else {
+                    mark >= trade.tpPrice || kotlin.math.abs(mark - trade.tpPrice) < kotlin.math.abs(mark - trade.slPrice)
+                }
                 val finalStatus = if (hitTp) TradeEntity.STATUS_WIN_TP else TradeEntity.STATUS_LOSS_SL
-                val pnl = computeShortPnlUsdt(trade.entryPrice, mark, trade.quantity)
+                val netPnl = computeTradePnlUsdt(trade.side, trade.entryPrice, mark, trade.quantity) - totalFee
                 osflDao.upsertTrade(
                     trade.copy(
                         status = finalStatus,
                         lastPrice = mark,
                         exitPrice = mark,
-                        realizedPnlUsdt = pnl,
+                        realizedPnlUsdt = netPnl,
                         unrealizedPnlUsdt = 0.0,
+                        feeUsdt = totalFee,
                         closedAtMs = nowMs,
                     ),
                 )
             } else {
                 val mark = pos.markPrice.toDoubleOrNull() ?: trade.lastPrice
-                val uPnl = pos.unRealizedProfit.toDoubleOrNull()
-                    ?: computeShortPnlUsdt(trade.entryPrice, mark, trade.quantity)
+                val hitSl = if (isShort) mark >= trade.slPrice else mark <= trade.slPrice
+                val hitTp = if (isShort) mark <= trade.tpPrice else mark >= trade.tpPrice
+
+                // Active failsafe: if mark price already crossed SL or TP while position is still open on Binance, close it now
+                if (hitSl || hitTp) {
+                    val rule = getOrFetchSymbolRules(trade.symbol, useTestnet = false)
+                    val stepSize = rule?.stepSize ?: "0.001"
+                    val closeRes = runCatching {
+                        binanceSignedClient.closeShortPosition(
+                            apiKey = creds.apiKey,
+                            apiSecret = creds.apiSecret,
+                            symbol = trade.symbol,
+                            quantity = kotlin.math.abs(pos.positionAmt.toDoubleOrNull() ?: trade.quantity),
+                            stepSize = stepSize,
+                            useTestnet = false,
+                        )
+                    }.getOrNull()
+                    val exitPrice = closeRes?.exitPrice ?: mark
+                    val exitFee = closeRes?.exitFeeUsdt ?: estimateLegFeeUsdt(exitPrice, trade.quantity)
+                    val totalFee = entryFee + exitFee
+                    val netPnl = computeTradePnlUsdt(trade.side, trade.entryPrice, exitPrice, trade.quantity) - totalFee
+                    val finalStatus = if (hitSl) TradeEntity.STATUS_LOSS_SL else TradeEntity.STATUS_WIN_TP
+                    osflDao.upsertTrade(
+                        trade.copy(
+                            status = finalStatus,
+                            lastPrice = exitPrice,
+                            exitPrice = exitPrice,
+                            realizedPnlUsdt = netPnl,
+                            unrealizedPnlUsdt = 0.0,
+                            feeUsdt = totalFee,
+                            closedAtMs = nowMs,
+                            notes = "Closed via ${if (hitSl) "SL" else "TP"} failsafe",
+                        ),
+                    )
+                    continue
+                }
+
+                // If SL or TP Algo order is missing, try attaching it automatically via /fapi/v1/algoOrder
+                var updatedSlId = trade.slOrderId
+                var updatedTpId = trade.tpOrderId
+                var updatedNote = trade.notes
+                if ((updatedSlId == null || updatedTpId == null) && isShort) {
+                    val rule = getOrFetchSymbolRules(trade.symbol, useTestnet = false)
+                    if (rule != null) {
+                        val hedgeMode = binanceSignedClient.isHedgeMode(creds.apiKey, creds.apiSecret, useTestnet = false)
+                        val qty = kotlin.math.abs(pos.positionAmt.toDoubleOrNull() ?: trade.quantity)
+                        if (updatedSlId == null) {
+                            updatedSlId = runCatching {
+                                binanceSignedClient.placeProtectiveAlgoOrder(
+                                    apiKey = creds.apiKey,
+                                    apiSecret = creds.apiSecret,
+                                    symbol = trade.symbol,
+                                    closingSide = "BUY",
+                                    type = "STOP_MARKET",
+                                    triggerPrice = trade.slPrice,
+                                    quantity = qty,
+                                    rules = rule,
+                                    hedgeMode = hedgeMode,
+                                    positionSide = "SHORT",
+                                    useTestnet = false,
+                                )
+                            }.getOrNull()
+                        }
+                        if (updatedTpId == null) {
+                            updatedTpId = runCatching {
+                                binanceSignedClient.placeProtectiveAlgoOrder(
+                                    apiKey = creds.apiKey,
+                                    apiSecret = creds.apiSecret,
+                                    symbol = trade.symbol,
+                                    closingSide = "BUY",
+                                    type = "TAKE_PROFIT_MARKET",
+                                    triggerPrice = trade.tpPrice,
+                                    quantity = qty,
+                                    rules = rule,
+                                    hedgeMode = hedgeMode,
+                                    positionSide = "SHORT",
+                                    useTestnet = false,
+                                )
+                            }.getOrNull()
+                        }
+                        if (updatedSlId != null && updatedTpId != null) {
+                            updatedNote = updatedNote?.replace(Regex("SL order failed:.*|TP order failed:.*"), "")?.trim()?.ifBlank { "Live · SL & TP active" }
+                        }
+                    }
+                }
+
+                val grossUnrealized = pos.unRealizedProfit.toDoubleOrNull()
+                    ?: computeTradePnlUsdt(trade.side, trade.entryPrice, mark, trade.quantity)
+                val estExitFee = estimateLegFeeUsdt(mark, trade.quantity)
+                val netUnrealized = grossUnrealized - entryFee - estExitFee
                 osflDao.upsertTrade(
                     trade.copy(
                         lastPrice = mark,
-                        unrealizedPnlUsdt = uPnl,
+                        unrealizedPnlUsdt = netUnrealized,
+                        feeUsdt = entryFee,
+                        slOrderId = updatedSlId,
+                        tpOrderId = updatedTpId,
+                        notes = updatedNote,
                     ),
                 )
             }
@@ -675,6 +920,13 @@ class TradeManager @Inject constructor(
             }
         }
 
+        const val FUTURES_TAKER_FEE_RATE = BinanceSignedClient.DEFAULT_TAKER_FEE_RATE
+
+        fun estimateLegFeeUsdt(price: Double, quantity: Double): Double {
+            if (!price.isFinite() || !quantity.isFinite() || price <= 0.0 || quantity <= 0.0) return 0.0
+            return price * quantity * FUTURES_TAKER_FEE_RATE
+        }
+
         fun computeShortPnlUsdt(entryPrice: Double, currentOrExitPrice: Double, quantity: Double): Double =
             (entryPrice - currentOrExitPrice) * quantity
 
@@ -685,9 +937,22 @@ class TradeManager @Inject constructor(
                 (currentOrExitPrice - entryPrice) * quantity
             }
 
+        fun computeNetUnrealizedPnlUsdt(
+            side: String,
+            entryPrice: Double,
+            livePrice: Double,
+            quantity: Double,
+            entryFeeUsdt: Double,
+        ): Double = computeTradePnlUsdt(side, entryPrice, livePrice, quantity) -
+            entryFeeUsdt -
+            estimateLegFeeUsdt(livePrice, quantity)
+
         fun formatSignedUsdt(pnl: Double): String {
             val sign = if (pnl >= 0.0) "+" else "-"
             return "$sign$${String.format(java.util.Locale.US, "%.2f", kotlin.math.abs(pnl))}"
         }
+
+        fun formatFee(fee: Double): String =
+            String.format(java.util.Locale.US, "%.3f", kotlin.math.abs(fee))
     }
 }

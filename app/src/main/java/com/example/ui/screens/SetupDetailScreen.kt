@@ -53,6 +53,7 @@ import java.util.Locale
 import com.example.ui.components.CandlestickChart
 import com.example.ui.components.LiveFeedStatusPill
 import com.example.ui.components.OsflSegChip
+import com.example.ui.components.SetupActivityInlineStrip
 import com.example.ui.components.TradeChartOverlay
 import com.example.ui.theme.OsflTheme
 import com.example.ui.viewmodel.ChartFitMode
@@ -421,6 +422,10 @@ private fun SetupChecklistRail(
             )
         }
 
+        setup.activity?.let { act ->
+            SetupActivityInlineStrip(activity = act)
+        }
+
         items.forEach { item ->
             Row(
                 modifier = Modifier
@@ -476,10 +481,16 @@ private fun SetupChecklistRail(
         }
 
         if (activeTrade != null) {
+            val entryFee = if (activeTrade.feeUsdt > 0.0) activeTrade.feeUsdt else TradeManager.estimateLegFeeUsdt(activeTrade.entryPrice, activeTrade.quantity)
             val livePnl = if (activeTrade.isOpen) {
-                TradeManager.computeTradePnlUsdt(activeTrade.side, activeTrade.entryPrice, liveSpotPrice, activeTrade.quantity)
+                TradeManager.computeNetUnrealizedPnlUsdt(activeTrade.side, activeTrade.entryPrice, liveSpotPrice, activeTrade.quantity, entryFee)
             } else {
                 activeTrade.realizedPnlUsdt
+            }
+            val displayFee = if (activeTrade.isOpen) {
+                entryFee + TradeManager.estimateLegFeeUsdt(liveSpotPrice, activeTrade.quantity)
+            } else {
+                activeTrade.feeUsdt
             }
             val pnlCol = when {
                 livePnl > 0.0 -> OsflTheme.colors.longAccent
@@ -497,7 +508,7 @@ private fun SetupChecklistRail(
             ) {
                 Column {
                     Text(
-                        text = "${activeTrade.mode.uppercase()} ${activeTrade.status}",
+                        text = "${activeTrade.mode.uppercase()} ${activeTrade.status} · Fee -$${TradeManager.formatFee(displayFee)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = OsflTheme.colors.faint,
                     )

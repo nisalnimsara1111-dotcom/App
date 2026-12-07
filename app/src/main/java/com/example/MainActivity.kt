@@ -32,12 +32,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.data.trading.TradeManager
 import com.example.notification.SetupNotificationManager
 import com.example.ui.screens.ScannerScreen
 import com.example.ui.screens.SettingsScreen
@@ -50,7 +54,11 @@ import com.example.ui.viewmodel.SettingsViewModel
 import com.example.ui.viewmodel.SetupDetailViewModel
 import com.example.ui.viewmodel.TradesViewModel
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
+import javax.inject.Inject
 
 @Serializable
 object ScannerRoute
@@ -67,12 +75,28 @@ data class SetupDetailRoute(val setupId: String)
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
+    @Inject lateinit var tradeManager: TradeManager
+
     private var pendingDeepLinkSetupId by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         pendingDeepLinkSetupId = intent?.getStringExtra(SetupNotificationManager.EXTRA_SETUP_ID)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    val hasOpenTrades = runCatching {
+                        tradeManager.allTradesFlow.first().any { it.isOpen }
+                    }.getOrDefault(false)
+                    if (hasOpenTrades) {
+                        runCatching { tradeManager.refreshOpenTradesWithLivePrices() }
+                    }
+                    delay(3_000L)
+                }
+            }
+        }
 
         setContent {
             OsflScannerTheme {

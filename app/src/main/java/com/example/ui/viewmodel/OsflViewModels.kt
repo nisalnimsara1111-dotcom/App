@@ -18,8 +18,11 @@ import com.example.data.repository.ScannerRepository
 import com.example.data.trading.TradeManager
 import com.example.data.trading.TradingRuntimeStatus
 import com.example.domain.engine.OsflEngine
+import com.example.domain.model.ActivityStatus
 import com.example.domain.model.Candle
+import com.example.domain.model.CoinMarketActivity
 import com.example.domain.model.MacroStatus
+import com.example.domain.model.MarketRegime
 import com.example.domain.model.SetupGrade
 import com.example.domain.model.SetupSide
 import com.example.domain.model.SetupStatus
@@ -44,6 +47,16 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
+enum class ScannerDashboardTab { SETUPS, RANKED_COINS }
+
+enum class ActivityFilterMode(val label: String) {
+    ALL("All"),
+    ACTIVE_ONLY("Active Only"),
+    MOMENTUM("Momentum / Exp"),
+    TRENDING("Trending"),
+    RANGING("Ranging"),
+}
+
 data class ScannerUiState(
     val nyClockText: String = "—",
     val macroPillText: String = "NY session",
@@ -55,6 +68,15 @@ data class ScannerUiState(
     val activeFoundCount: Int = 0,
     val showingSample: Boolean = true,
     val searchQuery: String = "",
+    val rankedCoins: List<CoinMarketActivity> = emptyList(),
+    val totalRankedCount: Int = 0,
+    val activeRankedCount: Int = 0,
+    val slowMarketCount: Int = 0,
+    val avgActivityScore: Int = 0,
+    val topRankedCoin: CoinMarketActivity? = null,
+    val dominantRegime: MarketRegime? = null,
+    val selectedTab: ScannerDashboardTab = ScannerDashboardTab.SETUPS,
+    val activityFilter: ActivityFilterMode = ActivityFilterMode.ALL,
 )
 
 @HiltViewModel
@@ -65,6 +87,8 @@ class ScannerViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val searchQueryFlow = MutableStateFlow("")
+    private val selectedTabFlow = MutableStateFlow(ScannerDashboardTab.SETUPS)
+    private val activityFilterFlow = MutableStateFlow(ActivityFilterMode.ALL)
     private val sampleSetupPair: Pair<TradeSetup, List<Candle>> by lazy { OsflEngine.buildSampleSetup() }
 
     private val nyTickerFlow: Flow<Long> = flow {
@@ -74,13 +98,34 @@ class ScannerViewModel @Inject constructor(
         }
     }
 
+    private data class BaseScanSnapshot(
+        val nowMs: Long,
+        val settings: UserSettings,
+        val scanProgress: ScanProgressState,
+        val storedRows: List<TradeSetup>,
+        val query: String,
+    )
+
     val uiState: StateFlow<ScannerUiState> = combine(
-        nyTickerFlow,
-        settingsStore.settingsFlow,
-        scannerRepository.scanState,
-        scannerRepository.storedSetupsFlow,
-        searchQueryFlow,
-    ) { nowMs, settings, scanProgress, storedRows, query ->
+        combine(
+            nyTickerFlow,
+            settingsStore.settingsFlow,
+            scannerRepository.scanState,
+            scannerRepository.storedSetupsFlow,
+            searchQueryFlow,
+        ) { nowMs, settings, scanProgress, storedRows, query ->
+            BaseScanSnapshot(nowMs, settings, scanProgress, storedRows, query)
+        },
+        scannerRepository.rankedCoinsFlow,
+        selectedTabFlow,
+        activityFilterFlow,
+    ) { base, allRanked, selectedTab, activityFilter ->
+        val nowMs = base.nowMs
+        val settings = base.settings
+        val scanProgress = base.scanProgress
+        val storedRows = base.storedRows
+        val query = base.query
+
         val ny = OsflEngine.fmtNY(nowMs, withSec = true)
         val macroStatus = OsflEngine.nextMacro(nowMs)
         val (liveFlag, pillText) = when (macroStatus) {
@@ -117,6 +162,32 @@ class ScannerViewModel @Inject constructor(
             else -> emptyList()
         }
 
+        val filteredRanked = allRanked.filter { coin ->
+            val matchesQuery = q.isEmpty() || coin.symbol.contains(q)
+            val matchesMode = when (activityFilter) {
+                ActivityFilterMode.ALL -> true
+                ActivityFilterMode.ACTIVE_ONLY -> coin.status != ActivityStatus.SLOW_MARKET
+                ActivityFilterMode.MOMENTUM ->
+                    coin.status == ActivityStatus.HIGHLY_ACTIVE ||
+                        coin.status == ActivityStatus.MOMENTUM_INCREASING ||
+                        coin.regime == MarketRegime.VOLATILITY_EXPANSION
+                ActivityFilterMode.TRENDING ->
+                    coin.regime == MarketRegime.STRONG_TRENDING ||
+                        coin.regime == MarketRegime.WEAK_TRENDING
+                ActivityFilterMode.RANGING -> coin.regime == MarketRegime.RANGING
+            }
+            matchesQuery && matchesMode
+        }
+
+        val activeCount = allRanked.count {
+            it.status == ActivityStatus.HIGHLY_ACTIVE ||
+                it.status == ActivityStatus.MOMENTUM_INCREASING ||
+                it.status == ActivityStatus.ACTIVE
+        }
+        val slowCount = allRanked.count { it.status == ActivityStatus.SLOW_MARKET }
+        val avgScore = if (allRanked.isNotEmpty()) (allRanked.sumOf { it.score } / allRanked.size) else 0
+        val domRegime = allRanked.groupingBy { it.regime }.eachCount().maxByOrNull { it.value }?.key
+
         ScannerUiState(
             nyClockText = "${ny.wd} ${ny.clock} NY",
             macroPillText = pillText,
@@ -128,6 +199,15 @@ class ScannerViewModel @Inject constructor(
             activeFoundCount = entryNowStored.size,
             showingSample = visible.size == 1 && visible[0].isSample && entryNowStored.isEmpty(),
             searchQuery = query,
+            rankedCoins = filteredRanked,
+            totalRankedCount = allRanked.size,
+            activeRankedCount = activeCount,
+            slowMarketCount = slowCount,
+            avgActivityScore = avgScore,
+            topRankedCoin = allRanked.firstOrNull(),
+            dominantRegime = domRegime,
+            selectedTab = selectedTab,
+            activityFilter = activityFilter,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -136,6 +216,14 @@ class ScannerViewModel @Inject constructor(
             visibleSetups = listOf(sampleSetupPair.first),
         ),
     )
+
+    fun setSelectedTab(tab: ScannerDashboardTab) {
+        selectedTabFlow.value = tab
+    }
+
+    fun setActivityFilter(mode: ActivityFilterMode) {
+        activityFilterFlow.value = mode
+    }
 
     fun toggleTimeframe(tf: String) {
         viewModelScope.launch { settingsStore.toggleTimeframe(tf) }
@@ -286,6 +374,16 @@ class SetupDetailViewModel @Inject constructor(
                         )
                     }
                 }
+                val lastBar = feed.candles.lastOrNull()
+                if (curSetup != null && !curSetup.isSample && lastBar != null) {
+                    tradeManager.evaluateOpenTradesOnLiveTick(
+                        symbol = curSetup.symbol,
+                        livePrice = lastBar.c,
+                        candleHigh = lastBar.h,
+                        candleLow = lastBar.l,
+                        candleStartMs = lastBar.t,
+                    )
+                }
             }
         }
     }
@@ -391,6 +489,7 @@ data class TradesUiState(
     val closedTrades: List<TradeEntity> = emptyList(),
     val totalUnrealizedPnlUsdt: Double = 0.0,
     val totalRealizedPnlUsdt: Double = 0.0,
+    val totalFeesUsdt: Double = 0.0,
     val winCount: Int = 0,
     val lossCount: Int = 0,
     val expandedTradeId: String? = null,
@@ -409,20 +508,33 @@ class TradesViewModel @Inject constructor(
 
     private val expandedChartFeedFlow: Flow<LiveCandleFeed> = combine(
         expandedTradeIdFlow,
-        tradeManager.allTradesFlow,
+        tradeManager.allTradesFlow.map { list -> list.associate { it.id to (it.symbol to it.tf) } }.distinctUntilChanged(),
         settingsStore.settingsFlow,
-    ) { expandedId, allTrades, settings ->
-        Triple(expandedId, allTrades.firstOrNull { it.id == expandedId }, settings)
-    }.flatMapLatest { (expandedId, trade, settings) ->
-        if (expandedId == null || trade == null) {
+    ) { expandedId, tradeLookup, settings ->
+        val info = expandedId?.let { tradeLookup[it] }
+        Triple(expandedId, info, settings)
+    }.flatMapLatest { (expandedId, info, _) ->
+        if (expandedId == null || info == null) {
             flowOf(LiveCandleFeed())
         } else {
+            val (symbol, tf) = info
             liveCandleRepository.streamCandles(
-                symbol = trade.symbol,
-                tf = trade.tf,
+                symbol = symbol,
+                tf = tf,
                 useTestnet = false,
                 limit = 140,
-            )
+            ).onEach { feed ->
+                val lastBar = feed.candles.lastOrNull()
+                if (lastBar != null) {
+                    tradeManager.evaluateOpenTradesOnLiveTick(
+                        symbol = symbol,
+                        livePrice = lastBar.c,
+                        candleHigh = lastBar.h,
+                        candleLow = lastBar.l,
+                        candleStartMs = lastBar.t,
+                    )
+                }
+            }
         }
     }
 
@@ -447,6 +559,7 @@ class TradesViewModel @Inject constructor(
             closedTrades = closed,
             totalUnrealizedPnlUsdt = open.sumOf { it.unrealizedPnlUsdt },
             totalRealizedPnlUsdt = closed.sumOf { it.realizedPnlUsdt },
+            totalFeesUsdt = modeTrades.sumOf { it.feeUsdt },
             winCount = closed.count { it.realizedPnlUsdt > 0.0 },
             lossCount = closed.count { it.realizedPnlUsdt < 0.0 },
             expandedTradeId = expandedId,

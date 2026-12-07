@@ -53,6 +53,39 @@ data class FuturesOrderResponseDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class FuturesAlgoOrderResponseDto(
+    val algoId: Long? = null,
+    val clientAlgoId: String? = null,
+    val algoType: String? = null,
+    val orderType: String? = null,
+    val type: String? = null,
+    val symbol: String = "",
+    val side: String = "",
+    val algoStatus: String? = null,
+    val triggerPrice: String? = null,
+    val orderId: Long? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class PositionDualModeDto(
+    val dualSidePosition: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class FuturesUserTradeDto(
+    val symbol: String = "",
+    val id: Long = 0L,
+    val orderId: Long = 0L,
+    val side: String = "",
+    val price: String = "0",
+    val qty: String = "0",
+    val realizedPnl: String = "0",
+    val commission: String = "0",
+    val commissionAsset: String = "USDT",
+    val time: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
 data class BinanceErrorDto(
     val code: Int = 0,
     val msg: String = "",
@@ -62,9 +95,15 @@ data class LiveOrderExecutionResult(
     val orderId: Long,
     val avgPrice: Double,
     val executedQty: Double,
+    val entryFeeUsdt: Double,
     val slOrderId: Long?,
     val tpOrderId: Long?,
     val protectionWarning: String? = null,
+)
+
+data class CloseOrderResult(
+    val exitPrice: Double?,
+    val exitFeeUsdt: Double?,
 )
 
 @Singleton
@@ -78,7 +117,15 @@ class BinanceSignedClient @Inject constructor(
     private val positionAdapter = moshi.adapter<List<FuturesPositionRiskDto>>(
         Types.newParameterizedType(List::class.java, FuturesPositionRiskDto::class.java),
     )
+    private val userTradesAdapter = moshi.adapter<List<FuturesUserTradeDto>>(
+        Types.newParameterizedType(List::class.java, FuturesUserTradeDto::class.java),
+    )
+    private val algoOrderListAdapter = moshi.adapter<List<FuturesAlgoOrderResponseDto>>(
+        Types.newParameterizedType(List::class.java, FuturesAlgoOrderResponseDto::class.java),
+    )
     private val orderAdapter = moshi.adapter(FuturesOrderResponseDto::class.java)
+    private val algoOrderAdapter = moshi.adapter(FuturesAlgoOrderResponseDto::class.java)
+    private val dualModeAdapter = moshi.adapter(PositionDualModeDto::class.java)
     private val errorAdapter = moshi.adapter(BinanceErrorDto::class.java)
 
     suspend fun fetchUsdtBalance(
@@ -149,6 +196,175 @@ class BinanceSignedClient @Inject constructor(
         )
     }
 
+    suspend fun isHedgeMode(
+        apiKey: String,
+        apiSecret: String,
+        useTestnet: Boolean = false,
+    ): Boolean {
+        val raw = runCatching {
+            signedRequest(
+                method = "GET",
+                path = "/fapi/v1/positionSide/dual",
+                params = emptyList(),
+                apiKey = apiKey,
+                apiSecret = apiSecret,
+                useTestnet = useTestnet,
+            )
+        }.getOrNull() ?: return false
+        return runCatching { dualModeAdapter.fromJson(raw)?.dualSidePosition == true }.getOrDefault(false)
+    }
+
+    suspend fun fetchUserTrades(
+        apiKey: String,
+        apiSecret: String,
+        symbol: String,
+        orderId: Long? = null,
+        startTime: Long? = null,
+        limit: Int = 50,
+        useTestnet: Boolean = false,
+    ): List<FuturesUserTradeDto> {
+        val params = buildList {
+            add("symbol" to symbol)
+            if (orderId != null && orderId > 0L) add("orderId" to orderId.toString())
+            if (startTime != null && startTime > 0L) add("startTime" to startTime.toString())
+            add("limit" to limit.toString())
+        }
+        val raw = runCatching {
+            signedRequest(
+                method = "GET",
+                path = "/fapi/v1/userTrades",
+                params = params,
+                apiKey = apiKey,
+                apiSecret = apiSecret,
+                useTestnet = useTestnet,
+            )
+        }.getOrNull() ?: return emptyList()
+        return runCatching { userTradesAdapter.fromJson(raw).orEmpty() }.getOrDefault(emptyList())
+    }
+
+    suspend fun fetchOpenAlgoOrders(
+        apiKey: String,
+        apiSecret: String,
+        symbol: String,
+        useTestnet: Boolean = false,
+    ): List<FuturesAlgoOrderResponseDto> {
+        val raw = runCatching {
+            signedRequest(
+                method = "GET",
+                path = "/fapi/v1/openAlgoOrders",
+                params = listOf("symbol" to symbol),
+                apiKey = apiKey,
+                apiSecret = apiSecret,
+                useTestnet = useTestnet,
+            )
+        }.getOrNull() ?: return emptyList()
+        return runCatching { algoOrderListAdapter.fromJson(raw).orEmpty() }.getOrDefault(emptyList())
+    }
+
+    suspend fun cancelAllOrdersForSymbol(
+        apiKey: String,
+        apiSecret: String,
+        symbol: String,
+        useTestnet: Boolean = false,
+    ) {
+        runCatching {
+            signedRequest(
+                method = "DELETE",
+                path = "/fapi/v1/allOpenOrders",
+                params = listOf("symbol" to symbol),
+                apiKey = apiKey,
+                apiSecret = apiSecret,
+                useTestnet = useTestnet,
+            )
+        }
+        runCatching {
+            signedRequest(
+                method = "DELETE",
+                path = "/fapi/v1/algoOpenOrders",
+                params = listOf("symbol" to symbol),
+                apiKey = apiKey,
+                apiSecret = apiSecret,
+                useTestnet = useTestnet,
+            )
+        }
+    }
+
+    suspend fun placeProtectiveAlgoOrder(
+        apiKey: String,
+        apiSecret: String,
+        symbol: String,
+        closingSide: String,
+        type: String,
+        triggerPrice: Double,
+        quantity: Double,
+        rules: SymbolTradingRules,
+        hedgeMode: Boolean,
+        positionSide: String = "SHORT",
+        useTestnet: Boolean = false,
+    ): Long {
+        val triggerStr = roundToTick(triggerPrice, rules.tickSize)
+        val qtyStr = floorToStep(quantity, rules.stepSize)
+
+        suspend fun submitAlgo(workingType: String, useClosePosition: Boolean): Long {
+            val params = buildList {
+                add("algoType" to "CONDITIONAL")
+                add("symbol" to symbol)
+                add("side" to closingSide)
+                add("type" to type)
+                add("triggerPrice" to triggerStr)
+                add("workingType" to workingType)
+                if (hedgeMode) {
+                    add("positionSide" to positionSide)
+                }
+                if (useClosePosition) {
+                    add("closePosition" to "true")
+                } else {
+                    add("quantity" to qtyStr)
+                    if (!hedgeMode) {
+                        add("reduceOnly" to "true")
+                    }
+                }
+            }
+            val raw = signedRequest(
+                method = "POST",
+                path = "/fapi/v1/algoOrder",
+                params = params,
+                apiKey = apiKey,
+                apiSecret = apiSecret,
+                useTestnet = useTestnet,
+            )
+            val dto = algoOrderAdapter.fromJson(raw)
+            return dto?.algoId?.takeIf { it > 0L }
+                ?: dto?.orderId?.takeIf { it > 0L }
+                ?: throw BinanceApiException.HttpError(500, "Binance algoOrder returned no algoId: ${raw.take(120)}")
+        }
+
+        val attempts = listOf(
+            "MARK_PRICE" to true,
+            "CONTRACT_PRICE" to true,
+            "MARK_PRICE" to false,
+            "CONTRACT_PRICE" to false,
+        )
+        var lastError: Exception? = null
+        for ((workingType, useClosePos) in attempts) {
+            try {
+                return submitAlgo(workingType, useClosePos)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                // Only abort immediately on auth/IP/region errors; retry trigger/size parameter combos
+                if (e is BinanceApiException.ApiKeyIpOrPermissionError ||
+                    e is BinanceApiException.InvalidCredentialsError ||
+                    e is BinanceApiException.RestrictedRegion
+                ) {
+                    throw e
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Algo $type failed")
+    }
+
     suspend fun placeSellShortBracketOrder(
         apiKey: String,
         apiSecret: String,
@@ -179,18 +395,23 @@ class BinanceSignedClient @Inject constructor(
             )
         }
 
+        val hedgeMode = isHedgeMode(apiKey, apiSecret, useTestnet)
         ensureIsolatedAndLeverage(apiKey, apiSecret, symbol, leverage, useTestnet)
 
+        val entryParams = buildList {
+            add("symbol" to symbol)
+            add("side" to "SELL")
+            add("type" to "MARKET")
+            add("quantity" to qtyStr)
+            add("newOrderRespType" to "RESULT")
+            if (hedgeMode) {
+                add("positionSide" to "SHORT")
+            }
+        }
         val entryRaw = signedRequest(
             method = "POST",
             path = "/fapi/v1/order",
-            params = listOf(
-                "symbol" to symbol,
-                "side" to "SELL",
-                "type" to "MARKET",
-                "quantity" to qtyStr,
-                "newOrderRespType" to "RESULT",
-            ),
+            params = entryParams,
             apiKey = apiKey,
             apiSecret = apiSecret,
             useTestnet = useTestnet,
@@ -201,48 +422,59 @@ class BinanceSignedClient @Inject constructor(
         val filledQty = entryOrder.executedQty?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: qtyVal
         val filledAvgPrice = entryOrder.avgPrice?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: referencePrice
 
+        val fills = fetchUserTrades(
+            apiKey = apiKey,
+            apiSecret = apiSecret,
+            symbol = symbol,
+            orderId = entryOrder.orderId,
+            useTestnet = useTestnet,
+        )
+        val exactEntryFee = fills
+            .filter { it.commissionAsset.equals("USDT", ignoreCase = true) }
+            .sumOf { it.commission.toDoubleOrNull() ?: 0.0 }
+            .takeIf { it > 0.0 }
+            ?: (filledAvgPrice * filledQty * DEFAULT_TAKER_FEE_RATE)
+
         var slOrderId: Long? = null
         var tpOrderId: Long? = null
         var warning: String? = null
 
         try {
-            val slRaw = signedRequest(
-                method = "POST",
-                path = "/fapi/v1/order",
-                params = listOf(
-                    "symbol" to symbol,
-                    "side" to "BUY",
-                    "type" to "STOP_MARKET",
-                    "stopPrice" to roundToTick(slPrice, rules.tickSize),
-                    "closePosition" to "true",
-                    "workingType" to "MARK_PRICE",
-                ),
+            slOrderId = placeProtectiveAlgoOrder(
                 apiKey = apiKey,
                 apiSecret = apiSecret,
+                symbol = symbol,
+                closingSide = "BUY",
+                type = "STOP_MARKET",
+                triggerPrice = slPrice,
+                quantity = filledQty,
+                rules = rules,
+                hedgeMode = hedgeMode,
+                positionSide = "SHORT",
                 useTestnet = useTestnet,
             )
-            slOrderId = orderAdapter.fromJson(slRaw)?.orderId
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             warning = "SL order failed: ${e.message}"
         }
 
         try {
-            val tpRaw = signedRequest(
-                method = "POST",
-                path = "/fapi/v1/order",
-                params = listOf(
-                    "symbol" to symbol,
-                    "side" to "BUY",
-                    "type" to "TAKE_PROFIT_MARKET",
-                    "stopPrice" to roundToTick(tpPrice, rules.tickSize),
-                    "closePosition" to "true",
-                    "workingType" to "MARK_PRICE",
-                ),
+            tpOrderId = placeProtectiveAlgoOrder(
                 apiKey = apiKey,
                 apiSecret = apiSecret,
+                symbol = symbol,
+                closingSide = "BUY",
+                type = "TAKE_PROFIT_MARKET",
+                triggerPrice = tpPrice,
+                quantity = filledQty,
+                rules = rules,
+                hedgeMode = hedgeMode,
+                positionSide = "SHORT",
                 useTestnet = useTestnet,
             )
-            tpOrderId = orderAdapter.fromJson(tpRaw)?.orderId
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             warning = listOfNotNull(warning, "TP order failed: ${e.message}").joinToString(" | ")
         }
@@ -251,6 +483,7 @@ class BinanceSignedClient @Inject constructor(
             orderId = entryOrder.orderId,
             avgPrice = filledAvgPrice,
             executedQty = filledQty,
+            entryFeeUsdt = exactEntryFee,
             slOrderId = slOrderId,
             tpOrderId = tpOrderId,
             protectionWarning = warning,
@@ -264,34 +497,53 @@ class BinanceSignedClient @Inject constructor(
         quantity: Double,
         stepSize: String,
         useTestnet: Boolean,
-    ): Double? {
-        runCatching {
-            signedRequest(
-                method = "DELETE",
-                path = "/fapi/v1/allOpenOrders",
-                params = listOf("symbol" to symbol),
-                apiKey = apiKey,
-                apiSecret = apiSecret,
-                useTestnet = useTestnet,
-            )
-        }
+    ): CloseOrderResult {
+        cancelAllOrdersForSymbol(apiKey, apiSecret, symbol, useTestnet)
+        val hedgeMode = isHedgeMode(apiKey, apiSecret, useTestnet)
         val qtyStr = floorToStep(quantity, stepSize)
+        val params = buildList {
+            add("symbol" to symbol)
+            add("side" to "BUY")
+            add("type" to "MARKET")
+            add("quantity" to qtyStr)
+            if (hedgeMode) {
+                add("positionSide" to "SHORT")
+            } else {
+                add("reduceOnly" to "true")
+            }
+            add("newOrderRespType" to "RESULT")
+        }
         val raw = signedRequest(
             method = "POST",
             path = "/fapi/v1/order",
-            params = listOf(
-                "symbol" to symbol,
-                "side" to "BUY",
-                "type" to "MARKET",
-                "quantity" to qtyStr,
-                "reduceOnly" to "true",
-                "newOrderRespType" to "RESULT",
-            ),
+            params = params,
             apiKey = apiKey,
             apiSecret = apiSecret,
             useTestnet = useTestnet,
         )
-        return orderAdapter.fromJson(raw)?.avgPrice?.toDoubleOrNull()?.takeIf { it > 0.0 }
+        val order = orderAdapter.fromJson(raw)
+        val avgPrice = order?.avgPrice?.toDoubleOrNull()?.takeIf { it > 0.0 }
+        val executedQty = order?.executedQty?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: quantity
+        val fills = if (order != null && order.orderId > 0L) {
+            fetchUserTrades(
+                apiKey = apiKey,
+                apiSecret = apiSecret,
+                symbol = symbol,
+                orderId = order.orderId,
+                useTestnet = useTestnet,
+            )
+        } else {
+            emptyList()
+        }
+        val exactExitFee = fills
+            .filter { it.commissionAsset.equals("USDT", ignoreCase = true) }
+            .sumOf { it.commission.toDoubleOrNull() ?: 0.0 }
+            .takeIf { it > 0.0 }
+            ?: avgPrice?.let { it * executedQty * DEFAULT_TAKER_FEE_RATE }
+        return CloseOrderResult(
+            exitPrice = avgPrice,
+            exitFeeUsdt = exactExitFee,
+        )
     }
 
     suspend fun fetchCurrentPublicIp(): String? {
@@ -468,6 +720,8 @@ class BinanceSignedClient @Inject constructor(
             val units = priceBd.divide(tick, 0, RoundingMode.HALF_UP)
             return units.multiply(tick).stripTrailingZeros().toPlainString()
         }
+
+        const val DEFAULT_TAKER_FEE_RATE = 0.0005
 
         private val IP_REGEX = Regex("^[0-9a-fA-F.:]+$")
     }

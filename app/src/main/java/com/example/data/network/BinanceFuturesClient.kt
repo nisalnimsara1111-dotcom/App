@@ -99,7 +99,12 @@ data class SymbolTradingRules(
 @JsonClass(generateAdapter = true)
 data class Ticker24hrDto(
     val symbol: String = "",
+    val priceChangePercent: String? = null,
+    val lastPrice: String? = null,
+    val highPrice: String? = null,
+    val lowPrice: String? = null,
     val quoteVolume: String? = null,
+    val count: Long? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -250,6 +255,7 @@ class BinanceFuturesClient @Inject constructor(
     private suspend fun <T> apiGet(path: String, @Suppress("UNUSED_PARAMETER") useTestnet: Boolean, parser: (BufferedSource) -> T): T {
         val base = BASE_URL
         var lastStatus = 0
+        var retryDelayMs = 0L
         for (attempt in 0 until 4) {
             val request = Request.Builder()
                 .url(base + path)
@@ -269,6 +275,12 @@ class BinanceFuturesClient @Inject constructor(
                 val code = res.code
                 if (code == 429 || code == 418) {
                     lastStatus = code
+                    val retryAfterSec = res.header("Retry-After")?.trim()?.toLongOrNull()
+                    retryDelayMs = if (retryAfterSec != null && retryAfterSec > 0L) {
+                        (retryAfterSec * 1000L).coerceIn(700L, 10_000L)
+                    } else {
+                        800L * (attempt + 1)
+                    }
                 } else if (code == 451) {
                     throw BinanceApiException.RestrictedRegion
                 } else if (code == 403) {
@@ -294,7 +306,7 @@ class BinanceFuturesClient @Inject constructor(
             }
 
             if (lastStatus == 429 || lastStatus == 418) {
-                delay(700L * (attempt + 1))
+                delay(retryDelayMs.coerceAtLeast(700L))
             }
         }
         throw if (lastStatus != 0) BinanceApiException.HttpError(lastStatus) else BinanceApiException.RateLimited

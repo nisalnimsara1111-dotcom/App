@@ -511,25 +511,31 @@ private fun TradesSummaryCard(state: TradesUiState) {
             .background(OsflTheme.colors.surface)
             .border(1.dp, OsflTheme.colors.line)
             .padding(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         SummaryStat(
-            label = "UNREALIZED",
+            label = "NET UNREAL",
             value = TradeManager.formatSignedUsdt(state.totalUnrealizedPnlUsdt),
             valueColor = pnlColor(state.totalUnrealizedPnlUsdt),
             modifier = Modifier.weight(1f),
         )
         SummaryStat(
-            label = "REALIZED",
+            label = "NET REAL",
             value = TradeManager.formatSignedUsdt(state.totalRealizedPnlUsdt),
             valueColor = pnlColor(state.totalRealizedPnlUsdt),
             modifier = Modifier.weight(1f),
         )
         SummaryStat(
+            label = "FEES",
+            value = "-$${TradeManager.formatFee(state.totalFeesUsdt)}",
+            valueColor = OsflTheme.colors.muted,
+            modifier = Modifier.weight(0.95f),
+        )
+        SummaryStat(
             label = "W / L",
             value = "${state.winCount} / ${state.lossCount}",
             valueColor = OsflTheme.colors.fg,
-            modifier = Modifier.weight(0.8f),
+            modifier = Modifier.weight(0.75f),
         )
     }
 }
@@ -577,8 +583,10 @@ private fun OpenTradeCard(
     val usesLiq = trade.notes?.contains("Liquidity", ignoreCase = true) == true
     val isShort = trade.side == "short"
     val liveTick = if (isChartExpanded) chartFeed.candles.lastOrNull()?.c ?: trade.lastPrice else trade.lastPrice
+    val entryFee = if (trade.feeUsdt > 0.0) trade.feeUsdt else TradeManager.estimateLegFeeUsdt(trade.entryPrice, trade.quantity)
+    val estTotalFee = entryFee + TradeManager.estimateLegFeeUsdt(liveTick, trade.quantity)
     val liveUnrealized = if (isChartExpanded && chartFeed.candles.isNotEmpty()) {
-        TradeManager.computeTradePnlUsdt(trade.side, trade.entryPrice, liveTick, trade.quantity)
+        TradeManager.computeNetUnrealizedPnlUsdt(trade.side, trade.entryPrice, liveTick, trade.quantity, entryFee)
     } else {
         trade.unrealizedPnlUsdt
     }
@@ -638,6 +646,7 @@ private fun OpenTradeCard(
             TradeMetric(if (usesLiq) "Liq SL" else "Stop", px(trade.slPrice), OsflTheme.colors.shortAccent)
             TradeMetric(if (usesLiq) "Liq TP" else "2R TP", px(trade.tpPrice), OsflTheme.colors.longAccent)
             TradeMetric("Margin", "$${formatUsdt(trade.marginUsdt)} (${trade.leverage}x)")
+            TradeMetric("Est Fee", "-$${TradeManager.formatFee(estTotalFee)}", OsflTheme.colors.muted)
         }
 
         Row(
@@ -645,8 +654,15 @@ private fun OpenTradeCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val protectionBadge = if (trade.mode == TradeMode.LIVE.wire) {
+                val slState = if (trade.slOrderId != null) "SL✓" else "SL~"
+                val tpState = if (trade.tpOrderId != null) "TP✓" else "TP~"
+                " · $slState $tpState"
+            } else {
+                ""
+            }
             Text(
-                text = "${trade.mode.uppercase()} · ${formatTime(trade.openedAtMs)}",
+                text = "${trade.mode.uppercase()} · ${formatTime(trade.openedAtMs)}$protectionBadge",
                 style = MaterialTheme.typography.bodySmall,
                 color = OsflTheme.colors.faint,
                 modifier = Modifier.weight(1f),
@@ -764,6 +780,7 @@ private fun ClosedTradeCard(
                 TradeMetric("Entry", px(trade.entryPrice))
                 TradeMetric("Exit", px(trade.exitPrice ?: trade.lastPrice))
                 TradeMetric("Margin", "$${formatUsdt(trade.marginUsdt)} (${trade.leverage}x)")
+                TradeMetric("Fee", "-$${TradeManager.formatFee(trade.feeUsdt)}", OsflTheme.colors.muted)
                 trade.closedAtMs?.let { TradeMetric("Closed", formatTime(it)) }
             }
             OutlinedButton(
