@@ -33,9 +33,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -236,21 +239,26 @@ class SetupDetailViewModel @Inject constructor(
     private val tradeManager: TradeManager,
 ) : ViewModel() {
 
-    private val setupId: String = savedStateHandle["setupId"] ?: "sample"
+    private val setupId: String = savedStateHandle.get<String>("setupId")
+        ?.let { raw -> if (raw.contains("%")) android.net.Uri.decode(raw) else raw }
+        ?.takeIf { it.isNotBlank() }
+        ?: "sample"
     private val setupFlow = MutableStateFlow<TradeSetup?>(null)
     private val overlaysFlow = MutableStateFlow(ChartOverlays())
     private val fitModeFlow = MutableStateFlow(ChartFitMode.MODEL)
     private val loadedFlow = MutableStateFlow(false)
     private val feedbackFlow = MutableStateFlow<String?>(null)
     private val submittingFlow = MutableStateFlow(false)
+    private var triedCandleEnrichment = false
 
     private val liveFeedFlow: Flow<LiveCandleFeed> = combine(
-        setupFlow,
+        setupFlow.map { it?.let { s -> Triple(s.id, s.symbol, s.tf) to s.isSample } }.distinctUntilChanged(),
         settingsStore.settingsFlow,
-    ) { setup, settings ->
-        setup to settings
-    }.flatMapLatest { (setup, settings) ->
-        if (setup == null) {
+    ) { setupKey, _ ->
+        setupKey
+    }.flatMapLatest { setupKey ->
+        val setup = setupFlow.value
+        if (setup == null || setupKey == null) {
             flowOf(LiveCandleFeed())
         } else if (setup.isSample) {
             flowOf(
@@ -267,7 +275,18 @@ class SetupDetailViewModel @Inject constructor(
                 useTestnet = false,
                 initialCandles = cached,
                 limit = 500,
-            )
+            ).onEach { feed ->
+                val curSetup = setupFlow.value
+                if (curSetup != null && !curSetup.isSample && curSetup.sweepIndex < 0 && !triedCandleEnrichment && feed.candles.size >= 35) {
+                    triedCandleEnrichment = true
+                    scannerRepository.enrichSetupFromCandles(curSetup, feed.candles)?.let { enriched ->
+                        setupFlow.value = enriched.copy(
+                            liqSl = curSetup.liqSl ?: enriched.liqSl,
+                            liqTp = curSetup.liqTp ?: enriched.liqTp,
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -319,7 +338,8 @@ class SetupDetailViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            val loaded = scannerRepository.getSetupById(setupId) ?: OsflEngine.buildSampleSetup().first
+            val loaded = scannerRepository.getSetupById(setupId)
+                ?: if (setupId == "sample") OsflEngine.buildSampleSetup().first else null
             setupFlow.value = loaded
             loadedFlow.value = true
         }

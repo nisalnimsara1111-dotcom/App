@@ -99,8 +99,19 @@ class LiveCandleRepository @Inject constructor(
                 useTestnet = useTestnet,
                 listener = object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        val now = System.currentTimeMillis()
                         wsConnected.set(true)
-                        lastWsMessageMs.set(System.currentTimeMillis())
+                        lastWsMessageMs.set(now)
+                        val current = synchronized(stateLock) { series }
+                        if (current.isNotEmpty()) {
+                            trySend(
+                                LiveCandleFeed(
+                                    candles = current,
+                                    feedSource = LiveFeedSource.WEBSOCKET,
+                                    lastUpdateMs = now,
+                                ),
+                            )
+                        }
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {

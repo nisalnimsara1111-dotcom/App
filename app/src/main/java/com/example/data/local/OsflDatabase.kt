@@ -137,6 +137,9 @@ interface OsflDao {
     @Query("SELECT * FROM trades WHERE id = :id LIMIT 1")
     suspend fun getTradeById(id: String): TradeEntity?
 
+    @Query("SELECT * FROM trades WHERE setupId = :setupId ORDER BY openedAtMs DESC LIMIT 1")
+    suspend fun getTradeBySetupId(setupId: String): TradeEntity?
+
     @Query("SELECT EXISTS(SELECT 1 FROM trades WHERE id = :id)")
     suspend fun tradeExists(id: String): Boolean
 

@@ -11,6 +11,8 @@ import com.example.data.trading.TradeManager
 import com.example.domain.engine.OsflEngine
 import com.example.domain.model.Candle
 import com.example.domain.model.FindSetupsOptions
+import com.example.domain.model.SetupGrade
+import com.example.domain.model.SetupSide
 import com.example.domain.model.SetupStatus
 import com.example.domain.model.TradeSetup
 import com.example.notification.SetupNotificationManager
@@ -112,8 +114,125 @@ class ScannerRepository @Inject constructor(
         if (setupId == "sample") {
             return OsflEngine.buildSampleSetup().first
         }
-        val entity = osflDao.getStoredSetupById(setupId) ?: return null
-        return runCatching { json.decodeFromString<TradeSetup>(entity.setupJson) }.getOrNull()
+        osflDao.getStoredSetupById(setupId)?.let { entity ->
+            runCatching { json.decodeFromString<TradeSetup>(entity.setupJson) }.getOrNull()?.let {
+                return it
+            }
+        }
+        val trade = osflDao.getTradeBySetupId(setupId)
+        val parsed = parseSetupId(setupId)
+        if (trade != null) {
+            val side = if (trade.side == SetupSide.LONG.wire) SetupSide.LONG else SetupSide.SHORT
+            val grade = if (trade.grade == SetupGrade.A_PLUS.wire) SetupGrade.A_PLUS else SetupGrade.A
+            val tfMs = OsflEngine.TF_MS[trade.tf] ?: 900_000L
+            val sweepTime = parsed?.sweepTime ?: trade.openedAtMs
+            val usesLiq = trade.notes?.contains("Liquidity", ignoreCase = true) == true
+            val macro = OsflEngine.candleMacroList(sweepTime, tfMs).firstOrNull() ?: OsflEngine.OFF_MACRO
+            return TradeSetup(
+                id = setupId,
+                symbol = trade.symbol,
+                tf = trade.tf,
+                side = side,
+                grade = grade,
+                sweepIndex = -1,
+                sweepTime = sweepTime,
+                poolIndex = -1,
+                keyLevel = trade.slPrice,
+                eq = trade.entryPrice,
+                rangeLow = kotlin.math.min(trade.slPrice, trade.tpPrice),
+                rangeHigh = kotlin.math.max(trade.slPrice, trade.tpPrice),
+                rangeFrom = -1,
+                macro = macro,
+                ifvg = null,
+                breaker = null,
+                smt = false,
+                status = SetupStatus.ACTIVE,
+                entry = trade.entryPrice,
+                sl = trade.slPrice,
+                tp = trade.tpPrice,
+                entryIndex = -1,
+                entryTime = trade.openedAtMs,
+                vol = 0.0,
+                dp = trade.dp,
+                isSample = false,
+                liqSl = if (usesLiq) trade.slPrice else null,
+                liqTp = if (usesLiq) trade.tpPrice else null,
+            )
+        }
+        if (parsed != null) {
+            val tfMs = OsflEngine.TF_MS[parsed.tf] ?: 900_000L
+            val macro = OsflEngine.candleMacroList(parsed.sweepTime, tfMs).firstOrNull() ?: OsflEngine.OFF_MACRO
+            return TradeSetup(
+                id = setupId,
+                symbol = parsed.symbol,
+                tf = parsed.tf,
+                side = parsed.side,
+                grade = SetupGrade.A,
+                sweepIndex = -1,
+                sweepTime = parsed.sweepTime,
+                poolIndex = -1,
+                keyLevel = 0.0,
+                eq = 0.0,
+                rangeLow = 0.0,
+                rangeHigh = 0.0,
+                rangeFrom = -1,
+                macro = macro,
+                ifvg = null,
+                breaker = null,
+                smt = false,
+                status = SetupStatus.ACTIVE,
+                entry = 0.0,
+                sl = 0.0,
+                tp = 0.0,
+                entryIndex = -1,
+                entryTime = parsed.sweepTime,
+                vol = 0.0,
+                dp = 4,
+                isSample = false,
+            )
+        }
+        return null
+    }
+
+    fun enrichSetupFromCandles(setup: TradeSetup, candles: List<Candle>): TradeSetup? {
+        if (setup.isSample || candles.size < 35) return null
+        val found = OsflEngine.findSetups(
+            candles = candles,
+            tf = setup.tf,
+            refCandles = null,
+            opt = FindSetupsOptions(
+                weekdaysOnly = false,
+                macroOnly = false,
+                entryNowOnly = false,
+            ),
+            symbol = setup.symbol,
+            vol = setup.vol,
+            dp = setup.dp,
+            isSample = false,
+        )
+        return found.firstOrNull { it.id == setup.id }
+            ?: found.firstOrNull { it.side == setup.side && kotlin.math.abs(it.sweepTime - setup.sweepTime) <= (OsflEngine.TF_MS[setup.tf] ?: 900_000L) }
+    }
+
+    private data class ParsedSetupId(
+        val symbol: String,
+        val tf: String,
+        val side: SetupSide,
+        val sweepTime: Long,
+    )
+
+    private fun parseSetupId(setupId: String): ParsedSetupId? {
+        val parts = setupId.split('|')
+        if (parts.size != 4) return null
+        val symbol = parts[0].takeIf { it.isNotBlank() } ?: return null
+        val tf = parts[1].takeIf { OsflEngine.TF_MS.containsKey(it) } ?: return null
+        val side = when (parts[2].lowercase()) {
+            SetupSide.LONG.wire -> SetupSide.LONG
+            SetupSide.SHORT.wire -> SetupSide.SHORT
+            else -> return null
+        }
+        val sweepTime = parts[3].toLongOrNull() ?: return null
+        return ParsedSetupId(symbol = symbol, tf = tf, side = side, sweepTime = sweepTime)
     }
 
     suspend fun getCachedCandles(symbol: String, tf: String): List<Candle> {

@@ -519,13 +519,13 @@ private fun ControlsSection(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OsflSegChip(
                         label = "NY weekdays",
-                        selected = state.settings.weekdaysOnly,
+                        selected = false,
                         onClick = onToggleWeekdays,
                         modifier = Modifier.testTag("weekdays_toggle"),
                     )
                     OsflSegChip(
-                        label = if (state.settings.macroOnly) "Macro only" else "Any time",
-                        selected = state.settings.macroOnly,
+                        label = "Any time",
+                        selected = false,
                         onClick = onToggleMacroOnly,
                         modifier = Modifier.testTag("macro_only_toggle"),
                     )
@@ -672,68 +672,92 @@ private fun SetupBookRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .background(OsflTheme.colors.surfaceElevated, RoundedCornerShape(2.dp))
-                    .border(1.dp, OsflTheme.colors.line, RoundedCornerShape(2.dp))
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Box(
+                    modifier = Modifier
+                        .background(OsflTheme.colors.surfaceElevated, RoundedCornerShape(2.dp))
+                        .border(1.dp, OsflTheme.colors.line, RoundedCornerShape(2.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = setup.grade.wire,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OsflTheme.colors.fg,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+
                 Text(
-                    text = setup.grade.wire,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    text = setup.symbol,
+                    style = MaterialTheme.typography.titleMedium,
                     color = OsflTheme.colors.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-            }
 
-            Text(
-                text = setup.symbol,
-                style = MaterialTheme.typography.titleMedium,
-                color = OsflTheme.colors.fg,
-            )
-
-            Text(
-                text = "${setup.tf} ${setup.side.display}",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-                color = sideColor,
-            )
-
-            if (setup.smt) {
                 Text(
-                    text = "SMT",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = OsflTheme.colors.longAccent,
-                    modifier = Modifier
-                        .background(OsflTheme.colors.longDim, RoundedCornerShape(2.dp))
-                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                    text = "${setup.tf} ${setup.side.display}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = sideColor,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
-
-            if (!setup.isSample && setup.inValidZone) {
-                val ageText = setup.candlesSinceEntry?.let { "${it}c" } ?: "0c"
-                val progText = setup.progressR?.let {
-                    String.format(java.util.Locale.US, "%.2fR", kotlin.math.max(0.0, it))
-                } ?: "Valid"
-                Text(
-                    text = "ENTRY NOW · $ageText · $progText",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = OsflTheme.colors.longAccent,
-                    modifier = Modifier
-                        .background(OsflTheme.colors.longDim, RoundedCornerShape(2.dp))
-                        .padding(horizontal = 5.dp, vertical = 2.dp),
-                )
-            }
-
-            Spacer(modifier = Modifier.weight(1f))
 
             Text(
                 text = if (!setup.isSample && setup.inValidZone) "Valid Zone" else setup.status.display,
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.SemiBold,
                 color = if (!setup.isSample && setup.inValidZone) OsflTheme.colors.longAccent else statusColor,
+                maxLines = 1,
+                softWrap = false,
             )
+        }
+
+        if ((!setup.isSample && setup.inValidZone) || setup.smt) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (!setup.isSample && setup.inValidZone) {
+                    val ageText = setup.candlesSinceEntry?.let { "${it}c" } ?: "0c"
+                    val progText = setup.progressR?.let {
+                        String.format(java.util.Locale.US, "%.2fR", kotlin.math.max(0.0, it))
+                    } ?: "Valid"
+                    Text(
+                        text = "ENTRY NOW · $ageText · $progText",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OsflTheme.colors.longAccent,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .background(OsflTheme.colors.longDim, RoundedCornerShape(2.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                if (setup.smt) {
+                    Text(
+                        text = "SMT",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = OsflTheme.colors.longAccent,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .background(OsflTheme.colors.longDim, RoundedCornerShape(2.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
         }
 
         Row(

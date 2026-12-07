@@ -384,6 +384,80 @@ class TradeManagerTest {
         assertTrue(rrTrade.notes?.contains("1:2 R:R") == true)
     }
 
+    @Test
+    fun `session toggles remain always off even when setter is called with true`() = runTest {
+        settingsStore.setWeekdaysOnly(true)
+        settingsStore.setMacroOnly(true)
+        val current = settingsStore.current()
+        assertEquals(false, current.weekdaysOnly)
+        assertEquals(false, current.macroOnly)
+    }
+
+    @Test
+    fun `open position setupId resolves to live non-sample setup after stored_setups is cleared`() = runTest {
+        val setup = sampleSetup(
+            symbol = "BOMEUSDT",
+            side = SetupSide.SHORT,
+            entry = 0.0004182,
+            sl = 0.0004290,
+            tp = 0.0003968,
+            liqSl = 0.0004290,
+            liqTp = 0.0003968,
+        ).copy(dp = 7)
+
+        db.osflDao().upsertTrade(
+            TradeEntity(
+                id = "paper_${setup.id}",
+                setupId = setup.id,
+                mode = TradeMode.PAPER.wire,
+                symbol = setup.symbol,
+                tf = setup.tf,
+                grade = setup.grade.wire,
+                side = setup.side.wire,
+                status = TradeEntity.STATUS_OPEN,
+                marginUsdt = 0.50,
+                leverage = 20,
+                notionalUsdt = 10.0,
+                quantity = 23912.0,
+                entryPrice = setup.entry,
+                slPrice = setup.sl,
+                tpPrice = setup.tp,
+                lastPrice = setup.entry,
+                exitPrice = null,
+                realizedPnlUsdt = 0.0,
+                unrealizedPnlUsdt = 0.0,
+                dp = setup.dp,
+                openedAtMs = 1_700_000_900_000L,
+                closedAtMs = null,
+                notes = "Prev Liquidity SL/TP",
+            ),
+        )
+        // Simulate a newer scan clearing stored_setups
+        db.osflDao().replaceStoredSetups(emptyList())
+
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val okHttp = OkHttpClient()
+        val binanceClient = BinanceFuturesClient(okHttp, moshi)
+        val notifManager = com.example.notification.SetupNotificationManager(context, db.osflDao())
+        val repo = com.example.data.repository.ScannerRepository(
+            binanceClient = binanceClient,
+            osflDao = db.osflDao(),
+            settingsStore = settingsStore,
+            notificationManager = notifManager,
+            tradeManager = tradeManager,
+            json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true },
+        )
+
+        val resolved = repo.getSetupById(setup.id)
+        assertNotNull(resolved)
+        assertEquals(false, resolved!!.isSample)
+        assertEquals("BOMEUSDT", resolved.symbol)
+        assertEquals("15m", resolved.tf)
+        assertEquals(0.0004182, resolved.entry, 1e-8)
+        assertEquals(0.0004290, resolved.liqSl ?: 0.0, 1e-8)
+        assertEquals(0.0003968, resolved.liqTp ?: 0.0, 1e-8)
+    }
+
     private fun sampleSetup(
         symbol: String,
         side: SetupSide,

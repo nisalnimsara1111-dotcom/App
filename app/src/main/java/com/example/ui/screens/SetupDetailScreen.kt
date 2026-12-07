@@ -133,7 +133,7 @@ fun SetupDetailScreen(
             )
         },
     ) { innerPadding ->
-        if (state.isLoading || setup == null) {
+        if (state.isLoading) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -141,6 +141,22 @@ fun SetupDetailScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 CircularProgressIndicator(color = OsflTheme.colors.fg)
+            }
+            return@Scaffold
+        }
+        if (setup == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "Setup unavailable. Return to open positions or scan again.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = OsflTheme.colors.muted,
+                )
             }
             return@Scaffold
         }

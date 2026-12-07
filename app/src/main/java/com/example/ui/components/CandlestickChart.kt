@@ -123,7 +123,7 @@ fun CandlestickChart(
         if (!initializedCamera) {
             val count = min(defaultVisibleCount, candles.size).coerceAtLeast(minCount).toFloat()
             val maxStart = max(0f, candles.size - count)
-            val initialStart = if (setup != null) {
+            val initialStart = if (setup != null && setup.sweepIndex in candles.indices) {
                 (setup.sweepIndex - count * 0.62f).coerceIn(0f, maxStart)
             } else {
                 maxStart
@@ -158,7 +158,7 @@ fun CandlestickChart(
     }
 
     val padLeftPx = with(density) { 8.dp.toPx() }
-    val padRightPx = with(density) { 78.dp.toPx() }
+    val padRightPx = with(density) { 86.dp.toPx() }
     val padTopPx = with(density) { 26.dp.toPx() }
     val padBottomVolPx = with(density) { 72.dp.toPx() }
     val padBottomNoVolPx = with(density) { 28.dp.toPx() }
@@ -166,8 +166,9 @@ fun CandlestickChart(
     val volBottomOffsetPx = with(density) { 22.dp.toPx() }
 
     val labelTextPx = with(density) { 10.sp.toPx() }
-    val axisTextPx = with(density) { 11.sp.toPx() }
-    val ohlcTextPx = with(density) { 11.5.sp.toPx() }
+    val axisTextPx = with(density) { 10.5.sp.toPx() }
+    val ohlcTextPx = with(density) { 11.sp.toPx() }
+    val ohlcMinTextPx = with(density) { 8.5.sp.toPx() }
     val watermarkTextPx = with(density) { 20.sp.toPx() }
 
     Canvas(
@@ -187,7 +188,7 @@ fun CandlestickChart(
                         viewCount = resetCount
                         val maxStart = max(0f, curSize - resetCount)
                         val s = latestSetup
-                        viewStart = if (s != null) {
+                        viewStart = if (s != null && s.sweepIndex in currentList.indices) {
                             (s.sweepIndex - resetCount * 0.62f).coerceIn(0f, maxStart)
                         } else {
                             maxStart
@@ -330,7 +331,7 @@ fun CandlestickChart(
 
         clipRect(left = plotX, top = plotY, right = plotX + plotW, bottom = plotY + plotH) {
             // PD zones & EQ line
-            if (setup != null && overlays.pd && setup.rangeFrom in candles.indices) {
+            if (setup != null && overlays.pd && setup.rangeFrom in candles.indices && setup.sweepIndex in candles.indices) {
                 val x0 = xOf(setup.rangeFrom) - cw
                 val x1 = xOf(min(candles.lastIndex, setup.sweepIndex + 8)) + cw
                 val yEq = yOf(setup.eq)
@@ -443,7 +444,7 @@ fun CandlestickChart(
             }
 
             // Stop Hunt marker
-            if (setup != null && overlays.hunt && setup.sweepIndex in candles.indices) {
+            if (setup != null && overlays.hunt && setup.sweepIndex in candles.indices && setup.poolIndex in candles.indices) {
                 val yK = yOf(setup.keyLevel)
                 drawLine(
                     color = OsflShort.copy(alpha = 0.85f),
@@ -469,9 +470,16 @@ fun CandlestickChart(
                 }
                 drawPath(tri, color = triColor)
                 labelPaint.color = triColor.toArgb()
+                val huntText = if (isShort) "STOP HUNT · BSL" else "STOP HUNT · SSL"
+                val huntW = labelPaint.measureText(huntText)
+                val huntX = if (sx + 12f + huntW > plotX + plotW - 4f) {
+                    max(plotX + 4f, sx - 12f - huntW)
+                } else {
+                    sx + 12f
+                }
                 drawContext.canvas.nativeCanvas.drawText(
-                    if (isShort) "STOP HUNT · BSL" else "STOP HUNT · SSL",
-                    sx + 12f,
+                    huntText,
+                    huntX,
                     if (isShort) sy - 14f else sy + 20f,
                     labelPaint,
                 )
@@ -526,8 +534,8 @@ fun CandlestickChart(
                 val liqDash = PathEffect.dashPathEffect(floatArrayOf(12f, 5f, 3f, 5f))
                 setup.liqSl?.let { lSl ->
                     val ySl = yOf(lSl)
-                    val anchorIdx = (setup.liqSlIndex ?: setup.poolIndex).coerceIn(0, candles.lastIndex)
-                    val ax = xOf(anchorIdx)
+                    val validIdx = (setup.liqSlIndex ?: setup.poolIndex).takeIf { it in candles.indices }
+                    val ax = validIdx?.let { xOf(it) } ?: plotX
                     drawLine(
                         color = OsflShort.copy(alpha = 0.90f),
                         start = Offset(ax, ySl),
@@ -535,17 +543,19 @@ fun CandlestickChart(
                         strokeWidth = 2.0f,
                         pathEffect = liqDash,
                     )
-                    drawCircle(
-                        color = OsflShort,
-                        radius = 5f,
-                        center = Offset(ax, ySl),
-                        style = Stroke(width = 2.2f),
-                    )
+                    if (validIdx != null) {
+                        drawCircle(
+                            color = OsflShort,
+                            radius = 5f,
+                            center = Offset(ax, ySl),
+                            style = Stroke(width = 2.2f),
+                        )
+                    }
                 }
                 setup.liqTp?.let { lTp ->
                     val yTp = yOf(lTp)
-                    val anchorIdx = (setup.liqTpIndex ?: setup.sweepIndex).coerceIn(0, candles.lastIndex)
-                    val ax = xOf(anchorIdx)
+                    val validIdx = (setup.liqTpIndex ?: setup.sweepIndex).takeIf { it in candles.indices }
+                    val ax = validIdx?.let { xOf(it) } ?: plotX
                     drawLine(
                         color = OsflLong.copy(alpha = 0.90f),
                         start = Offset(ax, yTp),
@@ -553,12 +563,14 @@ fun CandlestickChart(
                         strokeWidth = 2.0f,
                         pathEffect = liqDash,
                     )
-                    drawCircle(
-                        color = OsflLong,
-                        radius = 5f,
-                        center = Offset(ax, yTp),
-                        style = Stroke(width = 2.2f),
-                    )
+                    if (validIdx != null) {
+                        drawCircle(
+                            color = OsflLong,
+                            radius = 5f,
+                            center = Offset(ax, yTp),
+                            style = Stroke(width = 2.2f),
+                        )
+                    }
                 }
             }
         }
@@ -578,7 +590,11 @@ fun CandlestickChart(
             }
         }
 
-        // Grid + right-axis price ticks
+        val lastBar = candles.last()
+        val liveSpot = tradeOverlay?.livePrice ?: lastBar.c
+        val ly = yOf(liveSpot)
+
+        // Grid + right-axis price ticks (skip ticks that collide with the live price badge)
         axisPaint.textAlign = Paint.Align.LEFT
         for (g in 0..4) {
             val y = plotY + (plotH * g) / 4f
@@ -588,13 +604,15 @@ fun CandlestickChart(
                 end = Offset(plotX + plotW, y),
                 strokeWidth = 1f,
             )
-            val p = extHi - ((extHi - extLo) * g) / 4.0
-            drawContext.canvas.nativeCanvas.drawText(
-                OsflEngine.fmtPx(p, dp),
-                plotX + plotW + 8f,
-                y + axisTextPx * 0.35f,
-                axisPaint,
-            )
+            if (abs(y - ly) >= 12f + axisTextPx * 0.9f) {
+                val p = extHi - ((extHi - extLo) * g) / 4.0
+                drawContext.canvas.nativeCanvas.drawText(
+                    OsflEngine.fmtPx(p, dp),
+                    plotX + plotW + 6f,
+                    y + axisTextPx * 0.35f,
+                    axisPaint,
+                )
+            }
         }
 
         // Bottom NY time axis
@@ -613,7 +631,7 @@ fun CandlestickChart(
             ti += step
         }
 
-        // Right-axis R:R & Previous Liquidity tags (collision-avoiding)
+        // Right-axis R:R & Previous Liquidity tags (collision-avoiding against each other & live badge)
         if (overlays.rr || overlays.liq) {
             data class TagItem(val y: Float, val text: String, val color: Color)
             val tags = mutableListOf<TagItem>()
@@ -650,26 +668,37 @@ fun CandlestickChart(
                 }
             }
             tags.sortBy { it.y }
+            val minTagGap = labelTextPx * 1.35f
+            val badgeBandHalf = 14f + labelTextPx * 0.6f
             var lastY = -999f
             labelPaint.textAlign = Paint.Align.LEFT
             for (tag in tags) {
-                var ty = tag.y
-                if (ty < lastY + labelTextPx * 1.35f) {
-                    ty = lastY + labelTextPx * 1.35f
+                var ty = max(tag.y, lastY + minTagGap)
+                if (ly in plotY..(plotY + plotH) && abs(ty - ly) < badgeBandHalf) {
+                    val aboveY = ly - badgeBandHalf
+                    ty = if (tag.y <= ly && aboveY >= max(plotY, lastY + minTagGap)) {
+                        aboveY
+                    } else {
+                        max(ty, ly + badgeBandHalf)
+                    }
                 }
                 lastY = ty
                 if (ty < plotY || ty > plotY + plotH) continue
                 labelPaint.color = tag.color.toArgb()
-                drawContext.canvas.nativeCanvas.drawText(tag.text, plotX + plotW + 8f, ty + 4f, labelPaint)
+                drawContext.canvas.nativeCanvas.drawText(tag.text, plotX + plotW + 6f, ty + 4f, labelPaint)
             }
         }
 
-        // Last close / live price badge
-        val lastBar = candles.last()
-        val liveSpot = tradeOverlay?.livePrice ?: lastBar.c
-        val ly = yOf(liveSpot)
+        // Last close / live price badge (drawn after tags so price box stays crisp)
         if (ly in plotY..(plotY + plotH)) {
             val badgeColor = if (lastBar.c >= lastBar.o) OsflLong else OsflShort
+            val badgeText = OsflEngine.fmtPx(liveSpot, dp)
+            val savedSize = labelPaint.textSize
+            val maxBadgeW = padRightPx - 10f
+            val badgeW = labelPaint.measureText(badgeText)
+            if (badgeW > maxBadgeW && badgeW > 0f) {
+                labelPaint.textSize = (savedSize * (maxBadgeW / badgeW)).coerceAtLeast(with(density) { 8.sp.toPx() })
+            }
             drawRect(
                 color = badgeColor,
                 topLeft = Offset(plotX + plotW, ly - 12f),
@@ -677,21 +706,30 @@ fun CandlestickChart(
             )
             labelPaint.color = OsflBg.toArgb()
             drawContext.canvas.nativeCanvas.drawText(
-                OsflEngine.fmtPx(liveSpot, dp),
-                plotX + plotW + 6f,
-                ly + 5f,
+                badgeText,
+                plotX + plotW + 5f,
+                ly + 4.5f,
                 labelPaint,
             )
+            labelPaint.textSize = savedSize
         }
 
-        // Top OHLC readout bar
+        // Top OHLC readout bar (auto-fits width so tiny prices never clip off right edge)
         val defaultIdx = setup?.sweepIndex?.takeIf { it in candles.indices } ?: candles.lastIndex
         val inspectedIndex = crosshair?.index?.coerceIn(0, candles.lastIndex) ?: min(candles.lastIndex, max(a, defaultIdx))
         val bar = candles[inspectedIndex]
         val nyBar = OsflEngine.fmtNY(bar.t)
-        val ohlcText = "${nyBar.text}   O ${OsflEngine.fmtPx(bar.o, dp)}  H ${OsflEngine.fmtPx(bar.h, dp)}  L ${OsflEngine.fmtPx(bar.l, dp)}  C ${OsflEngine.fmtPx(bar.c, dp)}"
+        val fullOhlc = "${nyBar.text}  O ${OsflEngine.fmtPx(bar.o, dp)}  H ${OsflEngine.fmtPx(bar.h, dp)}  L ${OsflEngine.fmtPx(bar.l, dp)}  C ${OsflEngine.fmtPx(bar.c, dp)}"
+        val compactOhlc = "${nyBar.clock}  O ${OsflEngine.fmtPx(bar.o, dp)}  H ${OsflEngine.fmtPx(bar.h, dp)}  L ${OsflEngine.fmtPx(bar.l, dp)}  C ${OsflEngine.fmtPx(bar.c, dp)}"
+        val maxHeaderW = max(40f, size.width - plotX - 6f)
+        ohlcPaint.textSize = ohlcTextPx
+        val ohlcText = if (ohlcPaint.measureText(fullOhlc) <= maxHeaderW) fullOhlc else compactOhlc
+        val measuredOhlc = ohlcPaint.measureText(ohlcText)
+        if (measuredOhlc > maxHeaderW && measuredOhlc > 0f) {
+            ohlcPaint.textSize = (ohlcTextPx * (maxHeaderW / measuredOhlc)).coerceAtLeast(ohlcMinTextPx)
+        }
         ohlcPaint.color = (if (bar.c >= bar.o) OsflLong else OsflShort).toArgb()
-        drawContext.canvas.nativeCanvas.drawText(ohlcText, plotX, ohlcTextPx + 4f, ohlcPaint)
+        drawContext.canvas.nativeCanvas.drawText(ohlcText, plotX, ohlcPaint.textSize + 4f, ohlcPaint)
 
         // Active crosshair lines
         crosshair?.let { ch ->

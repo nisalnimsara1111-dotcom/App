@@ -64,8 +64,8 @@ data class UserSettings(
     val gradeFilter: String = "all",
     val bookFilter: String = "actionable",
     val minVolumeText: String = "2M",
-    val weekdaysOnly: Boolean = true,
-    val macroOnly: Boolean = true,
+    val weekdaysOnly: Boolean = false,
+    val macroOnly: Boolean = false,
     val backgroundScanEnabled: Boolean = false,
     val scanIntervalMinutes: Int = 1,
     val notifyGradeFilter: NotifyGradeFilter = NotifyGradeFilter.ALL_GRADES,
@@ -142,8 +142,8 @@ class SettingsStore @Inject constructor(
             gradeFilter = prefs[Keys.GRADE_FILTER] ?: "all",
             bookFilter = prefs[Keys.BOOK_FILTER]?.takeIf { it == "actionable" || it == "recent" } ?: "actionable",
             minVolumeText = prefs[Keys.MIN_VOLUME_TEXT]?.takeIf { it.isNotBlank() } ?: "2M",
-            weekdaysOnly = prefs[Keys.WEEKDAYS_ONLY] ?: true,
-            macroOnly = prefs[Keys.MACRO_ONLY] ?: true,
+            weekdaysOnly = false,
+            macroOnly = false,
             backgroundScanEnabled = prefs[Keys.BACKGROUND_SCAN_ENABLED] ?: false,
             scanIntervalMinutes = prefs[Keys.SCAN_INTERVAL_MINUTES]?.takeIf { it in VALID_INTERVALS } ?: 1,
             notifyGradeFilter = NotifyGradeFilter.fromWire(prefs[Keys.NOTIFY_GRADE_FILTER]),
@@ -218,8 +218,8 @@ class SettingsStore @Inject constructor(
     suspend fun setGradeFilter(grade: String) = updateString(Keys.GRADE_FILTER, grade)
     suspend fun setBookFilter(book: String) = updateString(Keys.BOOK_FILTER, book)
     suspend fun setMinVolumeText(vol: String) = updateString(Keys.MIN_VOLUME_TEXT, vol.ifBlank { "2M" })
-    suspend fun setWeekdaysOnly(enabled: Boolean) = updateBool(Keys.WEEKDAYS_ONLY, enabled)
-    suspend fun setMacroOnly(enabled: Boolean) = updateBool(Keys.MACRO_ONLY, enabled)
+    suspend fun setWeekdaysOnly(@Suppress("UNUSED_PARAMETER") enabled: Boolean) = updateBool(Keys.WEEKDAYS_ONLY, false)
+    suspend fun setMacroOnly(@Suppress("UNUSED_PARAMETER") enabled: Boolean) = updateBool(Keys.MACRO_ONLY, false)
     suspend fun setBackgroundScanEnabled(enabled: Boolean) = updateBool(Keys.BACKGROUND_SCAN_ENABLED, enabled)
     suspend fun setScanIntervalMinutes(minutes: Int) {
         val valid = if (minutes in VALID_INTERVALS) minutes else 1
